@@ -99,16 +99,26 @@
 ;; API: Create new user (admin only)
 (define-api asteroid/users/create (username email password role) ()
   "API endpoint to create a new user"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/users/create
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (handler-case
       (if (and username email password)
-          (let ((role-keyword (intern (string-upcase role) :keyword)))
-            (if (create-user username email password :role role-keyword :active t)
-                (api-output `(("status" . "success")
-                              ("message" . ,(format nil "User ~a created successfully" username))))
-                (api-output `(("status" . "error")
-                              ("message" . "Failed to create user"))
-                            :status 500)))
+          (let ((role-keyword (and (stringp role)
+                                   (find role *user-roles*
+                                         :key #'symbol-name :test #'string-equal))))
+            (cond
+              ((null role-keyword)
+               (api-output '(("status" . "error") ("message" . "Invalid user role"))
+                           :status 400))
+              ((create-user username email password :role role-keyword :active t)
+               (api-output `(("status" . "success")
+                             ("message" . ,(format nil "User ~a created successfully" username)))))
+              (t
+               (api-output '(("status" . "error") ("message" . "Failed to create user"))
+                           :status 500))))
           (api-output `(("status" . "error")
                         ("message" . "Missing required fields"))
                       :status 400))

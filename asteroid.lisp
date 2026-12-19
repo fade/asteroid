@@ -1082,15 +1082,18 @@
      :stream-base-url *stream-base-url*
      :default-stream-url (format nil "~a/asteroid.aac" *stream-base-url*))))
 
-;; User Management page (requires authentication)
+;; User Management page (administrators only)
 (define-page users-management #@"/admin/user" ()
   "User Management dashboard"
   (set-no-cache-headers)
-  (require-authentication)
-  (clip:process-to-string
-   (load-template "users")
-   :navbar-exclude '("profile" "users")
-   :title "ASTEROID RADIO - User Management"))
+  (if (require-role :admin :api t)
+      (clip:process-to-string
+       (load-template "users")
+       :navbar-exclude '("profile" "users")
+       :title "ASTEROID RADIO - User Management")
+      (progn
+        (radiance:redirect "/asteroid/login")
+        "")))
 
 ;; User Profile page (requires authentication)
 (define-page user-profile #@"/profile" ()

@@ -15,6 +15,7 @@ framework dependency doesn't bloat the production binary."
   :components ((:file "package")
                (:file "url-helpers")
                (:file "stream-config")
-               (:file "scheduler"))
+               (:file "scheduler")
+               (:file "authorization"))
   :perform (asdf:test-op (op c)
              (uiop:symbol-call :parachute :test :asteroid-tests)))
