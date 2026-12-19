@@ -17,6 +17,7 @@ framework dependency doesn't bloat the production binary."
                (:file "stream-config")
                (:file "scheduler")
                (:file "authorization")
-               (:file "registration"))
+               (:file "registration")
+               (:file "account-security"))
   :perform (asdf:test-op (op c)
              (uiop:symbol-call :parachute :test :asteroid-tests)))

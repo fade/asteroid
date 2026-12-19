@@ -29,6 +29,7 @@
           <span lquery="(text success-message)">Registration successful!</span>
         </div>
         <form method="post" action="/asteroid/register">
+          <input type="hidden" name="csrf-token" lquery="(attr :value csrf-token)">
           <div class="form-group">
             <label for="register-username">Username:</label>
             <input type="text" id="register-username" name="username" required

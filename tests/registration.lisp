@@ -148,7 +148,7 @@
       (is eq name (first (first calls)))
       (is equal (list name name) lookups)
       (false rendered)
-      (is = 307 status)
+      (is = 303 status)
       (is string= "/asteroid/profile" location))))
 
 (define-test registration/shows-empty-get-without-error

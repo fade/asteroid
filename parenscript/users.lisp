@@ -7,6 +7,14 @@
 (defparameter *users-js*
   (ps:ps*
    '(progn
+     (defun account-csrf-token ()
+       (let ((meta (ps:chain document
+                            (query-selector "meta[name='account-csrf-token']"))))
+         (if meta (ps:@ meta content) "")))
+     (defun escape-user-text (value)
+       (let ((node (ps:chain document (create-element "span"))))
+         (setf (ps:@ node text-content) (or value ""))
+         (ps:@ node inner-h-t-m-l)))
      
      ;; Load user stats
      (defun load-user-stats ()
@@ -48,8 +56,8 @@
              (users-html (ps:chain users
                                    (map (lambda (user)
                                           (+ "<tr>"
-                                             "<td>" (ps:@ user username) "</td>"
-                                             "<td>" (ps:@ user email) "</td>"
+                                             "<td>" (escape-user-text (ps:@ user username)) "</td>"
+                                             "<td>" (escape-user-text (ps:@ user email)) "</td>"
                                              "<td>"
                                              "<select onchange=\"updateUserRole('" (ps:@ user id) "', this.value)\">"
                                              "<option value=\"listener\" " (if (= (ps:@ user role) "listener") "selected" "") ">Listener</option>"
@@ -98,6 +106,7 @@
        (let ((form-data (ps:new (-form-data))))
          (ps:chain form-data (append "user-id" user-id))
          (ps:chain form-data (append "role" new-role))
+          (ps:chain form-data (append "csrf-token" (account-csrf-token)))
          
          (ps:chain
           (fetch "/api/asteroid/user/role"
@@ -123,6 +132,7 @@
        (let ((form-data (ps:new (-form-data))))
          (ps:chain form-data (append "user-id" user-id))
          (ps:chain form-data (append "active" 0))
+          (ps:chain form-data (append "csrf-token" (account-csrf-token)))
          
          (ps:chain
           (fetch "/api/asteroid/user/activate"
@@ -149,6 +159,7 @@
        (let ((form-data (ps:new (-form-data))))
          (ps:chain form-data (append "user-id" user-id))
          (ps:chain form-data (append "active" 1))
+          (ps:chain form-data (append "csrf-token" (account-csrf-token)))
          
          (ps:chain
           (fetch "/api/asteroid/user/activate"
@@ -193,6 +204,7 @@
          (ps:chain form-data (append "email" email))
          (ps:chain form-data (append "password" password))
          (ps:chain form-data (append "role" role))
+          (ps:chain form-data (append "csrf-token" (account-csrf-token)))
          
          (ps:chain
           (fetch "/api/asteroid/users/create"

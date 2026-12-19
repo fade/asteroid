@@ -46,6 +46,7 @@
                (:module :config
                 :components ((:file radiance-postgres)))
                (:file "conditions")
+               (:file "account-security")
                (:file "limiter")
                (:file "database")
                (:file "template-utils")

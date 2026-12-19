@@ -104,6 +104,9 @@
       (api-output '(("status" . "error")
                     ("message" . "Administrator access required"))
                   :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/users/create (account-request-error status :api t))))
   (handler-case
       (if (and username email password)
           (let ((role-keyword (and (stringp role)
@@ -188,6 +191,9 @@
       (api-output '(("status" . "error")
                     ("message" . "Administrator access required"))
                   :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/user/activate (account-request-error status :api t))))
   (format t "Activation of user: #~a set to ~a~%" user-id active)
   (with-error-handling
     (let ((user (when user-id
@@ -224,6 +230,9 @@
       (api-output '(("status" . "error")
                     ("message" . "Administrator access required"))
                   :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/user/role (account-request-error status :api t))))
   (format t "Role of user: #~a set to ~a~%" user-id role)
   (with-error-handling
     (let ((user (when user-id

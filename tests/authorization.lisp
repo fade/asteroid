@@ -3,15 +3,30 @@
 
 (in-package :asteroid-tests)
 
-(defun call-with-account-actor (actor path thunk)
-  "Call THUNK with a request and mocked account lookup for ACTOR's role."
+(defun call-with-account-actor (actor path thunk
+                                &key (method :post) (token :valid)
+                                  (session (make-hash-table)) (session-active t))
+  "Call THUNK with mocked account/session boundaries and an optional form token."
   (let ((radiance:*request*
-          (make-instance 'radiance:request :uri (radiance:make-uri :path path)))
+          (make-instance 'radiance:request :uri (radiance:make-uri :path path)
+                                          :http-method method))
         (radiance:*response* (make-instance 'radiance:response)))
     (with-stubbed-functions
         ((asteroid::get-current-user (lambda () actor))
          (asteroid::user-has-role-p
-          (lambda (user role) (and user (eq user role)))))
+          (lambda (user role) (and user (eq user role))))
+         (session:start (lambda (&optional ignored) (declare (ignore ignored)) session))
+         (session:get (lambda (&optional ignored)
+                        (declare (ignore ignored)) (when session-active session)))
+         (session:field
+          (lambda (owner &optional (field nil field-p))
+            (gethash (if field-p field owner) session)))
+         ((setf session:field)
+          (lambda (value owner &optional (field nil field-p))
+            (setf (gethash (if field-p field owner) session) value))))
+      (when token
+        (setf (gethash "csrf-token" (radiance:post-data radiance:*request*))
+              (if (eq token :valid) (asteroid::make-account-csrf-token) token)))
       (funcall thunk))))
 
 (defun call-account-creation (actor role &optional (created t))
@@ -70,13 +85,16 @@
     (call-with-account-actor
      actor "asteroid/admin/user"
      (lambda ()
+       (setf (radiance:http-method radiance:*request*) :get)
        (let ((output
                (with-stubbed-functions
                    ((asteroid::load-template
                      (lambda (name) (push name loads) :users-template))
                     (clip:process-to-string
                      (lambda (template &rest arguments)
-                       (declare (ignore arguments))
+                       (true (stringp (getf arguments :csrf-token)))
+                       (is string= "no-store" (radiance:header "Cache-Control"
+                                                              radiance:*response*))
                        (is eq :users-template template)
                        (incf renders)
                        "users-page")))

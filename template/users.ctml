@@ -3,6 +3,7 @@
 <head>
   <title data-text="title">Asteroid Radio - User Management</title>
   <meta charset="utf-8">
+  <meta name="account-csrf-token" lquery="(attr :content csrf-token)">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" type="text/css" href="/asteroid/static/asteroid.css">
   <script src="/asteroid/static/js/users.js"></script>
