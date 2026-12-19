@@ -1280,22 +1280,22 @@
 ;; Register page (GET)
 (define-page-with-limit register #@"/register" ()
   "User registration page"
-    (let ((username (radiance:post-var "username"))
-          (email (radiance:post-var "email"))
-          (password (radiance:post-var "password"))
-          (confirm-password (radiance:post-var "confirm-password")))
-      (if (and username password)
+    (let* ((username (radiance:post-var "username"))
+           (email (radiance:post-var "email"))
+           (password (radiance:post-var "password"))
+           (confirm-password (radiance:post-var "confirm-password"))
+           (input-error (registration-input-error username email password confirm-password)))
+      (if (or (eq :post (radiance:http-method *request*))
+              username email password confirm-password)
           ;; Handle registration form submission
           (cond
-            ;; Validate passwords match
-            ((not (string= password confirm-password))
-             (format t "Failed to register new user '~a': passwords do not match.~%" username)
+            (input-error
              (clip:process-to-string
               (load-template "register")
               :title "Asteroid Radio - Register"
               :display-error "display: block;"
               :display-success "display: none;"
-              :error-message "Passwords do not match"
+              :error-message input-error
               :success-message ""))
 
             ;; Check if username already exists

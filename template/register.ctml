@@ -30,9 +30,12 @@
         </div>
         <form method="post" action="/asteroid/register">
           <div class="form-group">
-            <label>Username:</label>
-            <input type="text" name="username" required minlength="3" maxlength="50">
-            <small style="color: #8892b0;">Minimum 3 characters</small>
+            <label for="register-username">Username:</label>
+            <input type="text" id="register-username" name="username" required
+                   aria-describedby="register-username-help">
+            <small id="register-username-help" style="color: #8892b0;">
+              3-50 Unicode characters; no whitespace or control characters.
+            </small>
           </div>
           <div class="form-group">
             <label>Email:</label>

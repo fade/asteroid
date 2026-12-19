@@ -8,8 +8,50 @@
 (defparameter *user-roles* '(:listener :dj :admin))
 
 ;; User management functions
+
+(defun unicode-whitespace-p (character)
+  "Return true for characters with the Unicode White_Space property."
+  (let ((code (char-code character)))
+    (or (<= #x0009 code #x000d)
+        (<= #x2000 code #x200a)
+        (member code '(#x0020 #x0085 #x00a0 #x1680 #x2028 #x2029
+                       #x202f #x205f #x3000)))))
+
+(defun valid-new-username-p (username)
+  "Accept 3-50 Unicode scalar characters without whitespace or control characters."
+  (and (stringp username)
+       (<= 3 (length username) 50)
+       (every (lambda (character)
+                (let ((code (char-code character)))
+                  (and (<= 0 code #x10ffff)
+                       (not (<= #xd800 code #xdfff))
+                       (not (< code #x20))
+                       (not (<= #x7f code #x9f))
+                       (not (unicode-whitespace-p character)))))
+              username)))
+
+(defun new-account-input-error (username email password)
+  "Return an input error message, or NIL without modifying account strings."
+  (cond
+    ((not (valid-new-username-p username))
+     "Username must contain 3-50 Unicode characters without whitespace or control characters")
+    ((not (and (stringp email) (plusp (length email))))
+     "Email is required")
+    ((not (and (stringp password) (plusp (length password))))
+     "Password is required")))
+
+(defun registration-input-error (username email password confirmation)
+  "Return an account or password-confirmation error message, or NIL."
+  (or (new-account-input-error username email password)
+      (cond
+        ((not (stringp confirmation)) "Password confirmation is required")
+        ((not (string= password confirmation)) "Passwords do not match"))))
+
 (defun create-user (username email password &key (role :listener) (active t))
-  "Create a new user account"
+  "Create a new user account; signal VALIDATION-ERROR before hashing invalid inputs."
+  (let ((message (new-account-input-error username email password)))
+    (when message
+      (error 'validation-error :message message)))
   (let ((user (dm:hull "USERS"))
         (password-hash (hash-password password)))
     (setf (dm:field user "username") username
