@@ -179,8 +179,12 @@
 
 (define-api asteroid/user/activate (user-id active) ()
   "API endpoint for setting the active state of an user account"
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user/activate
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (format t "Activation of user: #~a set to ~a~%" user-id active)
-  (require-role :admin)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))
@@ -211,12 +215,21 @@
 
 (define-api asteroid/user/role (user-id role) ()
   "API endpoint for setting the access role of an user account"
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user/role
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (format t "Role of user: #~a set to ~a~%" user-id role)
-  (require-role :admin)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))
-          (user-role (intern (string-upcase role) :keyword)))
+          (user-role (and (stringp role)
+                          (find role *user-roles*
+                                :key #'symbol-name :test #'string-equal))))
+
+      (unless user-role
+        (error 'validation-error :message "Invalid user role"))
 
       (unless user
         (error 'not-found-error :message "User not found"))

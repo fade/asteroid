@@ -87,6 +87,83 @@
                  (radiance:return-code radiance:*response*)
                  (radiance:header "Location" radiance:*response*)))))))
 
+(defun call-account-mutation (actor endpoint input &key (found t))
+  "Return status, account lookups, and mutations for ACTOR's account request."
+  (let ((lookups ()) (mutations ()))
+    (values
+     (call-with-account-actor
+      actor (concatenate 'string "api/" endpoint)
+      (lambda ()
+        (with-stubbed-functions
+            ((asteroid::find-user-by-id
+              (lambda (id) (push id lookups) (when found :target-user)))
+             (dm:field
+              (lambda (user field)
+                (declare (ignore user field))
+                "target-user"))
+             (asteroid::activate-user
+              (lambda (id) (push (list :activate id) mutations) t))
+             (asteroid::deactivate-user
+              (lambda (id) (push (list :deactivate id) mutations) t))
+             (asteroid::update-user-role
+              (lambda (id role) (push (list :role id role) mutations) t))
+             (radiance:api-output
+              (lambda (data &key (status 200) &allow-other-keys)
+                (declare (ignore data))
+                status)))
+          (radiance:call-api endpoint "17" input))))
+     (nreverse lookups)
+     (nreverse mutations))))
+
+(define-test account-mutations/denies-non-administrators-before-lookup
+  (dolist (actor '(nil :listener :dj))
+    (dolist (request '(("asteroid/user/activate" "0")
+                       ("asteroid/user/activate" "1")
+                       ("asteroid/user/role" "admin")
+                       ("asteroid/user/role" ("invalid"))))
+      (multiple-value-bind (status lookups mutations)
+          (call-account-mutation actor (first request) (second request))
+        (is = 403 status)
+        (false lookups)
+        (false mutations)))))
+
+(define-test account-activation/accepts-administrator-state-changes
+  (loop for input in '(0 "0" 1 "1")
+        for action in '(:deactivate :deactivate :activate :activate)
+        do (multiple-value-bind (status lookups mutations)
+               (call-account-mutation :admin "asteroid/user/activate" input)
+             (is = 200 status)
+             (is equal '("17") lookups)
+             (is equal (list (list action "17")) mutations))))
+
+(define-test account-role-change/accepts-administrator-role-choices
+  (loop for input in '("listener" "DJ" "Admin")
+        for role in '(:listener :dj :admin)
+        do (multiple-value-bind (status lookups mutations)
+               (call-account-mutation :admin "asteroid/user/role" input)
+             (is = 200 status)
+             (is equal '("17") lookups)
+             (is equal (list (list :role "17" role)) mutations))))
+
+(define-test account-role-change/rejects-invalid-roles-without-interning
+  (let* ((input "INVALID-ROLE-CHANGE-FOR-TEST")
+         (before (find-symbol input :keyword)))
+    (dolist (invalid (list input "" nil '("admin") :admin))
+      (multiple-value-bind (status lookups mutations)
+          (call-account-mutation :admin "asteroid/user/role" invalid)
+        (declare (ignore lookups))
+        (is = 400 status)
+        (false mutations)))
+    (is eq before (find-symbol input :keyword))))
+
+(define-test account-mutations/reports-missing-target-without-mutation
+  (dolist (request '(("asteroid/user/activate" "0") ("asteroid/user/role" "listener")))
+    (multiple-value-bind (status lookups mutations)
+        (call-account-mutation :admin (first request) (second request) :found nil)
+      (is = 404 status)
+      (is equal '("17") lookups)
+      (false mutations))))
+
 (define-test users-management/denies-non-administrators-before-rendering
   (dolist (actor '(nil :listener :dj))
     (multiple-value-bind (output loads renders status location)
