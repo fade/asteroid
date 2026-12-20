@@ -184,21 +184,19 @@
           (and (eq role :dj) (eq user-role :admin))))))
 
 (defun get-current-user ()
-  "Get the currently authenticated user from session"
+  "Return the session's existing active account, or NIL on lookup failure."
   (handler-case
       (let ((user-id (session:field "user-id")))
-        (format t "Session user-id: ~a~%" user-id)
         (when user-id
           (let ((user (find-user-by-id user-id)))
-            (format t "Found user: ~a~%" (if user "YES" "NO"))
-            user)))
-    (error (e)
-      (format t "Error getting current user: ~a~%" e)
-      nil)))
+            (when (and user (eql 1 (dm:field user "active")))
+              user))))
+    (error () nil)))
 
 (defun get-current-user-id ()
-  "Get the currently authenticated user's ID from session"
-  (session:field "user-id"))
+  "Return the active session account's ID, or NIL."
+  (let ((user (get-current-user)))
+    (when user (dm:id user))))
 
 (defun get-auth-state-js-var ()
   "Builds a JavaScript variable definition with the current authentication state
@@ -212,62 +210,26 @@
                ("username" . ,(when user (dm:field user "username"))))))))
 
 (defun require-authentication (&key (api nil))
-  "Require user to be authenticated. 
-   Returns T if authenticated, NIL if not (after emitting error response).
-   If :api t, returns JSON error (401). Otherwise redirects to login page.
-   Auto-detects API routes if not specified."
-  (let* ((user-id (session:field "user-id"))
-         (uri (radiance:path (radiance:uri *request*)))
-         ;; Use explicit flag if provided, otherwise auto-detect from URI
-         ;; Check for "api/" anywhere in the path
-         (is-api-request (if api t (or (search "/api/" uri)
-                                       (search "api/" uri)))))
-    (format t "Authentication check - User ID: ~a, URI: ~a, Is API: ~a~%" 
-            user-id uri (if is-api-request "YES" "NO"))
-    (if user-id
-        t  ; Authenticated - return T to continue
-        ;; Not authenticated - emit error and signal to stop processing
-        (progn
-          (if is-api-request
-              ;; API request - return JSON error with 401 status using api-output
-              (progn
-                (format t "Authentication failed - returning JSON 401~%")
-                (api-output `(("status" . "error")
-                              ("message" . "Authentication required"))
-                            :status 401))
-              ;; Page request - redirect to login
-              (progn
-                (format t "Authentication failed - redirecting to login~%")
-                (radiance:redirect "/login")))))))
+  "Return T for an active account; otherwise emit a denial and return NIL."
+  (if (get-current-user)
+      t
+      (let ((uri (radiance:path (radiance:uri radiance:*request*))))
+        (if (or api (search "/api/" uri) (search "api/" uri))
+            (api-output '(("status" . "error") ("message" . "Authentication required"))
+                        :status 401)
+            (radiance:redirect "/asteroid/login"))
+        nil)))
 
 (defun require-role (role &key (api nil))
-  "Require user to have a specific role.
-   Returns T if authorized, NIL if not (after emitting error response).
-   If :api t, returns JSON error (403). Otherwise redirects to login page.
-   Auto-detects API routes if not specified."
-  (let* ((current-user (get-current-user))
-         (uri (radiance:path (radiance:uri *request*)))
-         ;; Use explicit flag if provided, otherwise auto-detect from URI
-         ;; Check both "/api/" and "api/" since path may or may not have leading slash
-         (is-api-request (if api t (or (search "/api/" uri)
-                                       (and (>= (length uri) 4)
-                                            (string= "api/" (subseq uri 0 4)))))))
-    (format t "Current user for role check: ~a~%" (if current-user "FOUND" "NOT FOUND"))
-    (format t "Request URI: ~a, Is API: ~a~%" uri (if is-api-request "YES" "NO"))
-    (when current-user
-      (format t "User has role ~a: ~a~%" role (user-has-role-p current-user role)))
-    (if (and current-user (user-has-role-p current-user role))
-        t  ; Authorized - return T to continue
-        ;; Not authorized - emit error
-        (if is-api-request
-            ;; API request - return NIL (caller will handle JSON error)
-            (progn
-              (format t "Role check failed - authorization denied~%")
-              nil)
-            ;; Page request - redirect to login (redirect doesn't return)
-            (progn
-              (format t "Role check failed - redirecting to login~%")
-              (radiance:redirect "/asteroid/login"))))))
+  "Return T for an active account with ROLE; otherwise deny and return NIL."
+  (let ((user (get-current-user))
+        (uri (radiance:path (radiance:uri radiance:*request*))))
+    (if (and user (user-has-role-p user role))
+        t
+        (progn
+          (unless (or api (search "/api/" uri) (search "api/" uri))
+            (radiance:redirect "/asteroid/login"))
+          nil))))
 
 (defun update-user-role (user-id new-role)
   "Update a user's role"

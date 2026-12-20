@@ -65,7 +65,11 @@
 ;; API: Get all users (admin only)
 (define-api asteroid/users () ()
   "API endpoint to get all users"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/users
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (handler-case
       (let ((users (get-all-users)))
         (api-output `(("status" . "success")
@@ -86,7 +90,11 @@
 ;; API: Get user statistics (admin only)
 (define-api asteroid/user-stats () ()
   "API endpoint to get user statistics"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user-stats
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (handler-case
       (let ((stats (get-user-stats)))
         (api-output `(("status" . "success")
@@ -166,7 +174,14 @@
 ;; API: Reset user password (admin only)
 (define-api asteroid/admin/reset-password (username new-password) ()
   "API endpoint for admins to reset any user's password"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/admin/reset-password
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/admin/reset-password (account-request-error status :api t))))
   (with-error-handling
     (unless (and username new-password)
       (error 'validation-error :message "Missing required fields"))

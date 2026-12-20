@@ -19,7 +19,8 @@ framework dependency doesn't bloat the production binary."
                (:file "authorization")
                (:file "registration")
                (:file "account-security")
-               (:file "signup-admission"))
+               (:file "signup-admission")
+               (:file "account-sessions"))
   :perform (asdf:test-op (op c)
              (uiop:symbol-call :parachute :test :asteroid-tests)))
 
