@@ -1281,11 +1281,16 @@
                                           artists)))))))
 
 ;; Registration form and submission
-(define-page-with-limit register #@"/register" ()
+(define-page register #@"/register" ()
   "User registration page"
   (block register
     (when (eq :get (radiance:http-method *request*))
+      (let ((failure (signup-admission-error :view)))
+        (when failure (return-from register failure)))
       (return-from register (render-registration-form)))
+    (when (eq :post (radiance:http-method *request*))
+      (let ((failure (signup-admission-error :submit)))
+        (when failure (return-from register failure))))
     (let ((status (account-post-error)))
       (when status
         (return-from register (account-request-error status))))

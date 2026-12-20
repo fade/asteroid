@@ -12,7 +12,9 @@
                                           :http-method method))
         (radiance:*response* (make-instance 'radiance:response)))
     (with-stubbed-functions
-        ((asteroid::get-current-user (lambda () actor))
+        ((asteroid::signup-admission-check
+          (lambda (kind) (declare (ignore kind)) (values t 0)))
+         (asteroid::get-current-user (lambda () actor))
          (asteroid::user-has-role-p
           (lambda (user role) (and user (eq user role))))
          (session:start (lambda (&optional ignored) (declare (ignore ignored)) session))
