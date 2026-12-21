@@ -85,7 +85,12 @@
         (is = 0 inserts)))))
 
 (defun call-registration (fields method)
-  "Return creation calls, lookups, rendered bindings, status, and redirect."
+  "Return:
+creation calls
+lookups
+rendered bindings
+status
+redirect."
   (let ((calls ()) (lookups ()) (rendered nil))
     (call-with-account-actor
      nil "asteroid/register"

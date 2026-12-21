@@ -27,7 +27,7 @@
       </a>
     </c:unless>
     <c:unless test='(asteroid::member-string "users" (** :navbar-exclude))'>
-      <a href="/asteroid/admin/users"
+      <a href="/asteroid/admin/user"
          lquery='(attr :target (when framesetp "_self"))'>
         👥 Users
       </a>

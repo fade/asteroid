@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" type="text/css" href="/asteroid/static/asteroid.css">
   <script src="/asteroid/static/js/users.js"></script>
+  <script src="/asteroid/static/js/users-administration.js"></script>
 </head>
 <body>
   <div class="container">
@@ -80,9 +81,39 @@
     <!-- User List Container (populated by JavaScript) -->
     <div class="admin-section" id="users-list-section" style="display: none;">
       <h2>All Users</h2>
+      <p>Choose explicit accounts, up to 50 at a time. Patterns select only the current page.</p>
+      <p>Deletion requires the supported database schema and no surviving reviewer references.
+        If deletion is unavailable, use deactivation instead.</p>
+      <label for="account-pattern">Username pattern:</label>
+      <input id="account-pattern" type="text" aria-describedby="account-pattern-help">
+      <p id="account-pattern-help">Use * for any characters, ? for one Unicode character,
+        and \ to escape a literal character. Matching is case-sensitive, without normalization.
+        Limit: 128 characters.</p>
+      <div class="controls">
+        <button type="button" id="account-select-pattern">Select matching visible accounts</button>
+        <button type="button" id="account-clear-selection">Clear selection</button>
+        <button type="button" id="account-bulk-activate">Preview activation</button>
+        <button type="button" id="account-bulk-deactivate">Preview deactivation</button>
+        <button type="button" id="account-bulk-delete">Preview deletion</button>
+      </div>
+      <p id="account-selection-count" role="status" aria-live="polite"></p>
       <div id="users-container">
         <!-- Users table will be inserted here by JavaScript -->
       </div>
+      <div class="controls">
+        <button type="button" id="account-previous-page">Previous 100</button>
+        <button type="button" id="account-next-page">Next 100</button>
+      </div>
+      <section id="account-confirmation" hidden aria-labelledby="account-confirmation-heading">
+        <h3 id="account-confirmation-heading">Confirm exact accounts</h3>
+        <div id="account-confirmation-details"></div>
+        <p>Preview expires after five minutes. Changes to accounts or linked counts require a new preview.</p>
+        <p>Type exactly: <strong id="account-confirmation-phrase"></strong></p>
+        <label for="account-confirmation-input">Confirmation:</label>
+        <input id="account-confirmation-input" type="text" autocomplete="off">
+        <button type="button" id="account-confirm-action">Apply confirmed action</button>
+        <button type="button" id="account-cancel-confirmation">Cancel</button>
+      </section>
     </div>
   </div>
 </body>

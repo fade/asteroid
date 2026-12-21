@@ -66,6 +66,7 @@
                              (:file "spectrum-analyzer")))
                (:file "stream-media")
                (:file "user-management")
+               (:file "account-administration")
                (:file "playlist-management")
                (:file "stream-control")
                (:file "playlist-scheduler")

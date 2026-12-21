@@ -82,7 +82,12 @@
     (is = 1 (length calls))))
 
 (defun call-users-management (actor)
-  "Return page output, template loads, render count, status, and redirect for ACTOR."
+  "Return for ACTOR:
+page output
+template loads
+render count
+status
+redirect."
   (let ((loads ()) (renders 0))
     (call-with-account-actor
      actor "asteroid/admin/user"

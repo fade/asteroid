@@ -378,7 +378,7 @@
         <h3>👥 User Management</h3>
         <p>Manage user accounts, roles, and permissions.</p>
         <div class="controls">
-          <a href="/asteroid/admin/users" class="btn btn-primary">👥 Manage Users</a>
+          <a href="/asteroid/admin/user" class="btn btn-primary">👥 Manage Users</a>
         </div>
         
         <!-- Admin Password Reset Form -->

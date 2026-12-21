@@ -8,7 +8,11 @@
 (defparameter *signup-submit-hour-limit* 60)
 
 (defun signup-window-step (now started count limit seconds)
-  "Return allowed, start, incremented count, and retry seconds for one fixed window."
+  "Return for one fixed window:
+allowed
+start
+incremented count
+retry seconds."
   (check-type limit (integer 1 *))
   (when (>= now (+ started seconds))
     (setf started now count 0))
