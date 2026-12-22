@@ -15,6 +15,23 @@ framework dependency doesn't bloat the production binary."
   :components ((:file "package")
                (:file "url-helpers")
                (:file "stream-config")
-               (:file "scheduler"))
+               (:file "scheduler")
+               (:file "authorization")
+               (:file "registration")
+               (:file "account-security")
+               (:file "signup-admission")
+               (:file "account-sessions"))
+  :perform (asdf:test-op (op c)
+             (uiop:symbol-call :parachute :test :asteroid-tests)))
+
+(asdf:defsystem "asteroid-tests/postgres"
+  :description "Admission tests requiring an explicitly marked disposable PostgreSQL database."
+  :license "AGPL-3.0-or-later"
+  :depends-on ("asteroid-tests")
+  :serial t
+  :pathname "tests/"
+  :components ((:file "signup-admission-postgres")
+               (:file "account-lifecycle-postgres")
+               (:file "account-administration-postgres"))
   :perform (asdf:test-op (op c)
              (uiop:symbol-call :parachute :test :asteroid-tests)))

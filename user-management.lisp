@@ -8,8 +8,50 @@
 (defparameter *user-roles* '(:listener :dj :admin))
 
 ;; User management functions
+
+(defun unicode-whitespace-p (character)
+  "Return true for characters with the Unicode White_Space property."
+  (let ((code (char-code character)))
+    (or (<= #x0009 code #x000d)
+        (<= #x2000 code #x200a)
+        (member code '(#x0020 #x0085 #x00a0 #x1680 #x2028 #x2029
+                       #x202f #x205f #x3000)))))
+
+(defun valid-new-username-p (username)
+  "Accept 3-50 Unicode scalar characters without whitespace or control characters."
+  (and (stringp username)
+       (<= 3 (length username) 50)
+       (every (lambda (character)
+                (let ((code (char-code character)))
+                  (and (<= 0 code #x10ffff)
+                       (not (<= #xd800 code #xdfff))
+                       (not (< code #x20))
+                       (not (<= #x7f code #x9f))
+                       (not (unicode-whitespace-p character)))))
+              username)))
+
+(defun new-account-input-error (username email password)
+  "Return an input error message, or NIL without modifying account strings."
+  (cond
+    ((not (valid-new-username-p username))
+     "Username must contain 3-50 Unicode characters without whitespace or control characters")
+    ((not (and (stringp email) (plusp (length email))))
+     "Email is required")
+    ((not (and (stringp password) (plusp (length password))))
+     "Password is required")))
+
+(defun registration-input-error (username email password confirmation)
+  "Return an account or password-confirmation error message, or NIL."
+  (or (new-account-input-error username email password)
+      (cond
+        ((not (stringp confirmation)) "Password confirmation is required")
+        ((not (string= password confirmation)) "Passwords do not match"))))
+
 (defun create-user (username email password &key (role :listener) (active t))
-  "Create a new user account"
+  "Create a new user account; signal VALIDATION-ERROR before hashing invalid inputs."
+  (let ((message (new-account-input-error username email password)))
+    (when message
+      (error 'validation-error :message message)))
   (let ((user (dm:hull "USERS"))
         (password-hash (hash-password password)))
     (setf (dm:field user "username") username
@@ -142,21 +184,19 @@
           (and (eq role :dj) (eq user-role :admin))))))
 
 (defun get-current-user ()
-  "Get the currently authenticated user from session"
+  "Return the session's existing active account, or NIL on lookup failure."
   (handler-case
       (let ((user-id (session:field "user-id")))
-        (format t "Session user-id: ~a~%" user-id)
         (when user-id
           (let ((user (find-user-by-id user-id)))
-            (format t "Found user: ~a~%" (if user "YES" "NO"))
-            user)))
-    (error (e)
-      (format t "Error getting current user: ~a~%" e)
-      nil)))
+            (when (and user (eql 1 (dm:field user "active")))
+              user))))
+    (error () nil)))
 
 (defun get-current-user-id ()
-  "Get the currently authenticated user's ID from session"
-  (session:field "user-id"))
+  "Return the active session account's ID, or NIL."
+  (let ((user (get-current-user)))
+    (when user (dm:id user))))
 
 (defun get-auth-state-js-var ()
   "Builds a JavaScript variable definition with the current authentication state
@@ -170,103 +210,95 @@
                ("username" . ,(when user (dm:field user "username"))))))))
 
 (defun require-authentication (&key (api nil))
-  "Require user to be authenticated. 
-   Returns T if authenticated, NIL if not (after emitting error response).
-   If :api t, returns JSON error (401). Otherwise redirects to login page.
-   Auto-detects API routes if not specified."
-  (let* ((user-id (session:field "user-id"))
-         (uri (radiance:path (radiance:uri *request*)))
-         ;; Use explicit flag if provided, otherwise auto-detect from URI
-         ;; Check for "api/" anywhere in the path
-         (is-api-request (if api t (or (search "/api/" uri)
-                                       (search "api/" uri)))))
-    (format t "Authentication check - User ID: ~a, URI: ~a, Is API: ~a~%" 
-            user-id uri (if is-api-request "YES" "NO"))
-    (if user-id
-        t  ; Authenticated - return T to continue
-        ;; Not authenticated - emit error and signal to stop processing
-        (progn
-          (if is-api-request
-              ;; API request - return JSON error with 401 status using api-output
-              (progn
-                (format t "Authentication failed - returning JSON 401~%")
-                (api-output `(("status" . "error")
-                              ("message" . "Authentication required"))
-                            :status 401))
-              ;; Page request - redirect to login
-              (progn
-                (format t "Authentication failed - redirecting to login~%")
-                (radiance:redirect "/login")))))))
+  "Return T for an active account; otherwise emit a denial and return NIL."
+  (if (get-current-user)
+      t
+      (let ((uri (radiance:path (radiance:uri radiance:*request*))))
+        (if (or api (search "/api/" uri) (search "api/" uri))
+            (api-output '(("status" . "error") ("message" . "Authentication required"))
+                        :status 401)
+            (radiance:redirect "/asteroid/login"))
+        nil)))
 
 (defun require-role (role &key (api nil))
-  "Require user to have a specific role.
-   Returns T if authorized, NIL if not (after emitting error response).
-   If :api t, returns JSON error (403). Otherwise redirects to login page.
-   Auto-detects API routes if not specified."
-  (let* ((current-user (get-current-user))
-         (uri (radiance:path (radiance:uri *request*)))
-         ;; Use explicit flag if provided, otherwise auto-detect from URI
-         ;; Check both "/api/" and "api/" since path may or may not have leading slash
-         (is-api-request (if api t (or (search "/api/" uri)
-                                       (and (>= (length uri) 4)
-                                            (string= "api/" (subseq uri 0 4)))))))
-    (format t "Current user for role check: ~a~%" (if current-user "FOUND" "NOT FOUND"))
-    (format t "Request URI: ~a, Is API: ~a~%" uri (if is-api-request "YES" "NO"))
-    (when current-user
-      (format t "User has role ~a: ~a~%" role (user-has-role-p current-user role)))
-    (if (and current-user (user-has-role-p current-user role))
-        t  ; Authorized - return T to continue
-        ;; Not authorized - emit error
-        (if is-api-request
-            ;; API request - return NIL (caller will handle JSON error)
-            (progn
-              (format t "Role check failed - authorization denied~%")
-              nil)
-            ;; Page request - redirect to login (redirect doesn't return)
-            (progn
-              (format t "Role check failed - redirecting to login~%")
-              (radiance:redirect "/asteroid/login"))))))
+  "Return T for an active account with ROLE; otherwise deny and return NIL."
+  (let ((user (get-current-user))
+        (uri (radiance:path (radiance:uri radiance:*request*))))
+    (if (and user (user-has-role-p user role))
+        t
+        (progn
+          (unless (or api (search "/api/" uri) (search "api/" uri))
+            (radiance:redirect "/asteroid/login"))
+          nil))))
+
+(defun account-id (value)
+  "Return a positive signed-64-bit account ID, or signal VALIDATION-ERROR."
+  (let ((id (cond ((integerp value) value)
+                  ((and (stringp value) (<= 1 (length value) 19)
+                        (every (lambda (character) (find character "0123456789")) value))
+                   (parse-integer value)))))
+    (unless (and id (<= 1 id 9223372036854775807))
+      (error 'validation-error :message "Invalid account ID"))
+    id))
+
+(defun change-user-access (user-id &key (role nil role-p) (active nil active-p)
+                                       (actor-id (session:field "user-id")))
+  "Change one account's role or active state under a shared database table lock.
+Recheck the actor, reject self-deactivation, and retain an active administrator."
+  (unless actor-id
+    (error 'authorization-error :message "Administrator access required"))
+  (let ((target-id (account-id user-id)) (actor-id (account-id actor-id)))
+    (when (or (eq role-p active-p)
+              (and role-p (not (member role *user-roles*)))
+              (and active-p (not (member active '(0 1) :test #'eql))))
+      (error 'validation-error :message "Invalid account access change"))
+    (handler-case
+        (db:with-transaction ()
+          (unless (equal "read committed" (gethash "isolation" (first
+                    (rdb:sql "SELECT current_setting('transaction_isolation') AS isolation"))))
+            (error 'database-error :message "Account changes require read committed isolation"))
+          (rdb:sql "SET LOCAL lock_timeout = '2s'")
+          (rdb:sql "LOCK TABLE \"USERS\" IN SHARE ROW EXCLUSIVE MODE")
+          (let ((actor (first (rdb:sql "SELECT role, active FROM \"USERS\" WHERE _id=?"
+                                      actor-id)))
+                (target (first (rdb:sql "SELECT role, active FROM \"USERS\" WHERE _id=?"
+                                       target-id))))
+            (unless (and actor (eql 1 (gethash "active" actor))
+                         (equalp "admin" (gethash "role" actor)))
+              (error 'authorization-error :message "Administrator access required"))
+            (unless target (error 'not-found-error :message "User not found"))
+            (when (and active-p (zerop active) (= target-id actor-id))
+              (error 'authorization-error :message "You cannot deactivate your own account"))
+            (when (and (eql 1 (gethash "active" target))
+                       (equalp "admin" (gethash "role" target))
+                       (or (and role-p (not (eq role :admin)))
+                           (and active-p (zerop active)))
+                       (not (first (rdb:sql
+                            "SELECT _id FROM \"USERS\" WHERE active=1
+                             AND lower(role)='admin' AND _id<>? LIMIT 1" target-id))))
+              (error 'authorization-error :message "An active administrator must remain"))
+            (unless (= 1 (length
+                     (if role-p
+                         (rdb:sql "UPDATE \"USERS\" SET role=? WHERE _id=? RETURNING _id"
+                                  (string-downcase (symbol-name role)) target-id)
+                         (rdb:sql "UPDATE \"USERS\" SET active=? WHERE _id=? RETURNING _id"
+                                  active target-id))))
+              (error 'database-error :message "Account change did not update one account"))
+            t))
+      (asteroid-error (condition) (error condition))
+      (error () (error 'database-error :message "Account access change failed")))))
 
 (defun update-user-role (user-id new-role)
-  "Update a user's role"
-  (handler-case
-      (let ((user (find-user-by-id user-id)))
-        (if user
-            (progn
-              (setf (dm:field user "role") (string-downcase (symbol-name new-role)))
-              ;; (dm:save user)
-              (data-model-save user)
-              t)
-            (format t "Could not find user with id #~a~%" user-id)))
-    (error (e)
-      (format t "Error updating user role: ~a~%" e)
-      nil)))
+  "Set USER-ID's role through the transactional administrator checks."
+  (change-user-access user-id :role new-role))
 
 (defun deactivate-user (user-id)
-  "Deactivate a user account"
-  (handler-case
-      (let ((user (find-user-by-id user-id)))
-        (setf (dm:field user "active") 0)
-        ;; (dm:save user)
-        (data-model-save user)
-        (format t "Deactivated user ~a~%" user-id)
-        t)
-    (error (e)
-      (format t "Error deactivating user: ~a~%" e)
-      nil)))
+  "Deactivate USER-ID through the transactional administrator checks."
+  (change-user-access user-id :active 0))
 
 (defun activate-user (user-id)
-  "Activate a user account"
-  (handler-case
-      (let ((user (find-user-by-id user-id)))
-        (setf (dm:field user "active") 1)
-        ;; (dm:save user)
-        (data-model-save user)
-        (format t "Activated user ~a~%" user-id)
-        t)
-    (error (e)
-      (format t "Error activating user: ~a~%" e)
-      nil)))
+  "Activate USER-ID through the transactional administrator checks."
+  (change-user-access user-id :active 1))
 
 (defun get-all-users ()
   "Get all users from database"

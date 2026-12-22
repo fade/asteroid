@@ -65,7 +65,11 @@
 ;; API: Get all users (admin only)
 (define-api asteroid/users () ()
   "API endpoint to get all users"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/users
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (handler-case
       (let ((users (get-all-users)))
         (api-output `(("status" . "success")
@@ -86,7 +90,11 @@
 ;; API: Get user statistics (admin only)
 (define-api asteroid/user-stats () ()
   "API endpoint to get user statistics"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user-stats
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
   (handler-case
       (let ((stats (get-user-stats)))
         (api-output `(("status" . "success")
@@ -99,16 +107,33 @@
 ;; API: Create new user (admin only)
 (define-api asteroid/users/create (username email password role) ()
   "API endpoint to create a new user"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/users/create
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/users/create (account-request-error status :api t))))
   (handler-case
       (if (and username email password)
-          (let ((role-keyword (intern (string-upcase role) :keyword)))
-            (if (create-user username email password :role role-keyword :active t)
-                (api-output `(("status" . "success")
-                              ("message" . ,(format nil "User ~a created successfully" username))))
-                (api-output `(("status" . "error")
-                              ("message" . "Failed to create user"))
-                            :status 500)))
+          (let ((role-keyword (and (stringp role)
+                                   (find role *user-roles*
+                                         :key #'symbol-name :test #'string-equal))))
+            (cond
+              ((null role-keyword)
+               (api-output '(("status" . "error") ("message" . "Invalid user role"))
+                           :status 400))
+              ((new-account-input-error username email password)
+               (api-output `(("status" . "error")
+                             ("message" . ,(new-account-input-error username email password)))
+                           :status 400))
+              ((create-user username email password :role role-keyword :active t)
+               (api-output `(("status" . "success")
+                             ("message" . ,(format nil "User ~a created successfully" username)))))
+              (t
+               (api-output '(("status" . "error") ("message" . "Failed to create user"))
+                           :status 500))))
           (api-output `(("status" . "error")
                         ("message" . "Missing required fields"))
                       :status 400))
@@ -149,7 +174,14 @@
 ;; API: Reset user password (admin only)
 (define-api asteroid/admin/reset-password (username new-password) ()
   "API endpoint for admins to reset any user's password"
-  (require-role :admin)
+  (unless (require-role :admin :api t)
+    (return-from asteroid/admin/reset-password
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/admin/reset-password (account-request-error status :api t))))
   (with-error-handling
     (unless (and username new-password)
       (error 'validation-error :message "Missing required fields"))
@@ -169,8 +201,15 @@
 
 (define-api asteroid/user/activate (user-id active) ()
   "API endpoint for setting the active state of an user account"
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user/activate
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/user/activate (account-request-error status :api t))))
   (format t "Activation of user: #~a set to ~a~%" user-id active)
-  (require-role :admin)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))
@@ -201,12 +240,24 @@
 
 (define-api asteroid/user/role (user-id role) ()
   "API endpoint for setting the access role of an user account"
+  (unless (require-role :admin :api t)
+    (return-from asteroid/user/role
+      (api-output '(("status" . "error")
+                    ("message" . "Administrator access required"))
+                  :status 403)))
+  (let ((status (account-post-error)))
+    (when status
+      (return-from asteroid/user/role (account-request-error status :api t))))
   (format t "Role of user: #~a set to ~a~%" user-id role)
-  (require-role :admin)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))
-          (user-role (intern (string-upcase role) :keyword)))
+          (user-role (and (stringp role)
+                          (find role *user-roles*
+                                :key #'symbol-name :test #'string-equal))))
+
+      (unless user-role
+        (error 'validation-error :message "Invalid user role"))
 
       (unless user
         (error 'not-found-error :message "User not found"))

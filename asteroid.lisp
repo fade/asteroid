@@ -1082,15 +1082,21 @@
      :stream-base-url *stream-base-url*
      :default-stream-url (format nil "~a/asteroid.aac" *stream-base-url*))))
 
-;; User Management page (requires authentication)
+;; User Management page (administrators only)
 (define-page users-management #@"/admin/user" ()
   "User Management dashboard"
   (set-no-cache-headers)
-  (require-authentication)
-  (clip:process-to-string
-   (load-template "users")
-   :navbar-exclude '("profile" "users")
-   :title "ASTEROID RADIO - User Management"))
+  (if (require-role :admin :api t)
+      (progn
+        (setf (radiance:header "Cache-Control") "no-store")
+        (clip:process-to-string
+         (load-template "users")
+         :csrf-token (make-account-csrf-token)
+         :navbar-exclude '("profile" "users")
+         :title "ASTEROID RADIO - User Management"))
+      (progn
+        (radiance:redirect "/asteroid/login")
+        "")))
 
 ;; User Profile page (requires authentication)
 (define-page user-profile #@"/profile" ()
@@ -1274,64 +1280,35 @@
                                                                    (cdr (assoc :play_count a)) 0))))
                                           artists)))))))
 
-;; Register page (GET)
-(define-page-with-limit register #@"/register" ()
+;; Registration form and submission
+(define-page register #@"/register" ()
   "User registration page"
-    (let ((username (radiance:post-var "username"))
-          (email (radiance:post-var "email"))
-          (password (radiance:post-var "password"))
-          (confirm-password (radiance:post-var "confirm-password")))
-      (if (and username password)
-          ;; Handle registration form submission
-          (cond
-            ;; Validate passwords match
-            ((not (string= password confirm-password))
-             (format t "Failed to register new user '~a': passwords do not match.~%" username)
-             (clip:process-to-string
-              (load-template "register")
-              :title "Asteroid Radio - Register"
-              :display-error "display: block;"
-              :display-success "display: none;"
-              :error-message "Passwords do not match"
-              :success-message ""))
-
-            ;; Check if username already exists
-            ((find-user-by-username username)
-             (format t "Failed to register new user '~a': Username already exists.~%" username)
-             (clip:process-to-string
-              (load-template "register")
-              :title "Asteroid Radio - Register"
-              :display-error "display: block;"
-              :display-success "display: none;"
-              :error-message "Username already exists"
-              :success-message ""))
-
-            ;; Create the user
-            (t
-             (if (create-user username email password :role :listener :active t)
-                 (progn
-                   ;; Auto-login after successful registration
-                   (let ((user (find-user-by-username username)))
-                     (when user
-                       (let ((user-id (dm:id user)))
-                         (setf (session:field "user-id") user-id))))
-                   ;; Redirect new users to their profile page
-                   (radiance:redirect "/asteroid/profile"))
-                 (clip:process-to-string
-                  (load-template "register")
-                  :title "Asteroid Radio - Register"
-                  :display-error "display: block;"
-                  :display-success "display: none;"
-                  :error-message "Registration failed. Please try again."
-                  :success-message ""))))
-          ;; Show registration form (no POST data)
-          (clip:process-to-string
-           (load-template "register")
-           :title "Asteroid Radio - Register"
-           :display-error "display: none;"
-           :display-success "display: none;"
-           :error-message ""
-           :success-message ""))))
+  (block register
+    (when (eq :get (radiance:http-method *request*))
+      (let ((failure (signup-admission-error :view)))
+        (when failure (return-from register failure)))
+      (return-from register (render-registration-form)))
+    (when (eq :post (radiance:http-method *request*))
+      (let ((failure (signup-admission-error :submit)))
+        (when failure (return-from register failure))))
+    (let ((status (account-post-error)))
+      (when status
+        (return-from register (account-request-error status))))
+    (let* ((username (radiance:post-var "username"))
+           (email (radiance:post-var "email"))
+           (password (radiance:post-var "password"))
+           (confirmation (radiance:post-var "confirm-password"))
+           (message (registration-input-error username email password confirmation)))
+      (cond
+        (message (render-registration-form message))
+        ((find-user-by-username username)
+         (render-registration-form "Username already exists"))
+        ((create-user username email password :role :listener :active t)
+         (let ((user (find-user-by-username username)))
+           (when user
+             (setf (session:field "user-id") (dm:id user))))
+         (radiance:redirect "/asteroid/profile" :external 303))
+        (t (render-registration-form "Registration failed. Please try again."))))))
 
 (define-page-with-limit player #@"/player" (:limit-group "public")
   (set-no-cache-headers)

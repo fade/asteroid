@@ -131,16 +131,20 @@ Handles: integers (Unix epoch), local-time timestamps, strings, and NIL."
               (format-timestamp-iso8601 last-login))))))
 
 (defun data-model-save (data-model)
-  "Wrapper on data-model save method to bypass error using dm:save on lambdalite.
-It uses the same approach as dm:save under the hood through db:save."
-  (if (lambdalite-db-p)
-      (progn
-        (format t "Updating lambdalite collection '~a'~%" (dm:collection data-model))
-        (db:update (dm:collection data-model)
-                   (db:query (:= '_id (dm:id data-model)))
-                   (dm:field-table data-model)))
-      (progn
-        (format t "Updating database table '~a'~%" (dm:collection data-model))
-        ;; Normalize timestamp fields before saving to PostgreSQL
-        (normalize-user-timestamps data-model)
-        (dm:save data-model))))
+  "Save model fields without overwriting an account's role or active state."
+  (cond
+    ((equalp (dm:collection data-model) "USERS")
+     (unless (lambdalite-db-p) (normalize-user-timestamps data-model))
+     (let ((fields (make-hash-table :test 'equal)))
+       (maphash (lambda (key value)
+                  (unless (member key '("role" "active") :test #'equalp)
+                    (setf (gethash key fields) value)))
+                (dm:field-table data-model))
+       (db:update (dm:collection data-model)
+                  (db:query (:= '_id (dm:id data-model))) fields))
+     data-model)
+    ((lambdalite-db-p)
+     (db:update (dm:collection data-model)
+                (db:query (:= '_id (dm:id data-model)))
+                (dm:field-table data-model)))
+    (t (normalize-user-timestamps data-model) (dm:save data-model))))

@@ -46,6 +46,8 @@
                (:module :config
                 :components ((:file radiance-postgres)))
                (:file "conditions")
+               (:file "account-security")
+               (:file "signup-admission")
                (:file "limiter")
                (:file "database")
                (:file "template-utils")
@@ -64,6 +66,7 @@
                              (:file "spectrum-analyzer")))
                (:file "stream-media")
                (:file "user-management")
+               (:file "account-administration")
                (:file "playlist-management")
                (:file "stream-control")
                (:file "playlist-scheduler")
