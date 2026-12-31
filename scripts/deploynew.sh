@@ -11,12 +11,17 @@ PRODUCTION_HOST="b612.asteroid.radio"
 DEFAULT_ACCOUNT="asteroid"
 DEFAULT_WORKDIR="/home/asteroid/SourceCode/lisp/asteroid"
 DEFAULT_OLD_SHA256="61d23d6010cae98b953bf3b77df1a633fbb0b2cea1d1178968ae148ad3ebbc31"
-# Environment names the old station carried (values are never printed).
-ENV_ALLOWLIST="ASTEROID_DB_NAME ASTEROID_DB_PASSWORD ASTEROID_DB_USER ASTEROID_STREAM_URL ICECAST_ENABLE_YP ICECAST_HOSTNAME STATION_URL"
+# Environment names the old station carried plus the optional Icecast admin
+# credential (values are never printed).
+ENV_ALLOWLIST="ASTEROID_DB_NAME ASTEROID_DB_PASSWORD ASTEROID_DB_USER ASTEROID_STREAM_URL ICECAST_ADMIN_PASSWORD ICECAST_ADMIN_USER ICECAST_ENABLE_YP ICECAST_HOSTNAME STATION_URL"
 HELPER_TIMEOUT=20
+HELPER_KILL_GRACE=5
 STOP_TIMEOUT=10
-STARTUP_TIMEOUT=$((4 * (2 * HELPER_TIMEOUT + 3 * STOP_TIMEOUT + 6) + 60))
-UNIT_START_TIMEOUT=$((STARTUP_TIMEOUT + 60))
+STARTUP_TIMEOUT="" UNIT_START_TIMEOUT=""
+compute_timeouts() {
+  STARTUP_TIMEOUT=$((4 * (2 * HELPER_TIMEOUT + 3 * STOP_TIMEOUT + 6) + 60))
+  UNIT_START_TIMEOUT=$((STARTUP_TIMEOUT + 60))
+}
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
@@ -52,15 +57,22 @@ OPTIONS
   --supervisor-sha256 HEX  optional pin for the supervisor
   --env-file PATH          systemd EnvironmentFile (mode 0600, root or account
                            owned); default: derived from the old process's
-                           environment, allowlisted names only
+                           environment, allowlisted names only. Supply
+                           ICECAST_ADMIN_PASSWORD (and optionally
+                           ICECAST_ADMIN_USER) here if absent from the old environment.
   --account NAME           station account (default asteroid)
   --workdir DIR            station root / old cwd (default /home/asteroid/SourceCode/lisp/asteroid)
   --old-exe PATH           old executable (default WORKDIR/asteroid)
   --old-sha256 HEX         expected old digest (default: inventory value)
+  --helper-timeout N       readiness helper limit in seconds (default 20); a helper
+                           that ignores SIGTERM is killed 5 s later
   --app-port N             default 8080       --slynk-port N  default 4009
-  --no-slynk               supervisor runs with Slynk disabled
+  --no-slynk               skip the Slynk port check and pass --slynk-disabled to the
+                           supervisor; the station executable still controls whether
+                           it starts Slynk
   --screen-name NAME       name for rollback screen if none is recoverable
-  --unit-name NAME         default asteroid-station.service
+  --unit-name NAME         default asteroid-station.service; rollback uses the saved
+                           name and refuses a different one
   --unit-dir DIR           default /etc/systemd/system
   --release-dir DIR        default /usr/local/lib/asteroid
   --state-dir DIR          default /var/lib/asteroid-deploy
@@ -79,12 +91,20 @@ WHAT IT DOES
   check/apply first verify the single old process (exact executable, digest,
   account, cwd, argv, bash <- screen ancestry, sole owner of the app port, HTTP
   station identity), the release artefacts, the station root, the readiness
-  helper, the generated unit, and that haproxy is active. apply then stages the
+  helper, the generated unit, and HAProxy status (an inactive HAProxy gives a
+  warning and does not block apply). apply then stages the
   release immutably, preserves the old executable and private launch context
   under the state dir, installs the unit (not enabled unless --enable), stops
   exactly the verified screen, starts the unit, and verifies unit, process,
-  listener and the HTTP identity of the new station. Failure after the old
-  station stops triggers rollback to screen (unless --no-auto-rollback).
+  listener and the HTTP identity of the new station. Handled cutover failures
+  trigger screen rollback unless you pass --no-auto-rollback. An interruption can
+  require a manual rollback. A boot-enablement failure leaves the verified
+  station running.
+  check is advisory: it takes no lock, ignores the saved deployment phase, and
+  skips the account and readiness checks when not run as root or the account.
+  rollback acts only on the saved unit and launch context, is safe to repeat, and
+  accepts an already-restored old station only after verifying its process
+  identity and that it alone owns the application port.
   It never touches Docker, Compose, the database, haproxy, or any other unit,
   and never reboots. Secrets are never put on a command line or in a log.
 EOF
@@ -261,12 +281,18 @@ listener_pids() { # port -> pids owning a listener (empty if none); exit 3 if ow
     fi
   done <<<"$out" | sort -u
 }
-port_free() { [ -z "$(ss -H -ltn "sport = :$1")" ]; }
+port_check() { # port -> 0 free, 1 bound, 2 inspection failed (never treated as free)
+  local out
+  out=$(ss -H -ltn "sport = :$1" 2>/dev/null) || return 2
+  [ -z "$out" ]
+}
 
 # ---- old-process verification ----------------------------------------------
 OLD_PID="" OLD_START="" SCREEN_PID="" BASH_PID="" SCREEN_NAME_ORIG=""
-verify_old() { # expected_exe expected_sha -> sets OLD_*, SCREEN_*; dies on any mismatch
+SCREEN_START="" BASH_START="" FALLBACK_EXE=""
+verify_old() { # expected_exe expected_sha [expected_argv0] -> sets OLD_*, SCREEN_*; dies on any mismatch
   local want_exe=$1 want_sha=$2 d p exe found=() uids cwd args name i
+  local want_argv0=${3:-./$(basename "$1")}
   for d in /proc/[0-9]*; do
     p=${d#/proc/}
     exe=$(readlink "$d/exe" 2>/dev/null) || continue
@@ -284,13 +310,15 @@ verify_old() { # expected_exe expected_sha -> sets OLD_*, SCREEN_*; dies on any 
   [ "$cwd" = "$WORKDIR" ] || die "old process cwd $cwd differs from $WORKDIR"
   [ "$(exe_digest "$OLD_PID")" = "$want_sha" ] || die "old executable digest differs from $want_sha"
   mapfile -d '' -t args <"/proc/$OLD_PID/cmdline"
-  [ "${#args[@]}" -eq 1 ] && [ "${args[0]}" = "./$(basename "$want_exe")" ] || die "old argv is not exactly ./$(basename "$want_exe")"
+  [ "${#args[@]}" -eq 1 ] && [ "${args[0]}" = "$want_argv0" ] || die "old argv is not exactly $want_argv0"
   BASH_PID=$PS_PPID
   proc_stat "$BASH_PID" || die "old parent vanished"
+  BASH_START=$PS_START
   [ "$PS_COMM" = bash ] || die "old parent is '$PS_COMM', expected bash"
   [ "$(proc_uids "$BASH_PID" | cut -d' ' -f1)" = "$ACCOUNT_UID" ] || die "bash parent not owned by $ACCOUNT"
   SCREEN_PID=$PS_PPID
   proc_stat "$SCREEN_PID" || die "screen parent vanished"
+  SCREEN_START=$PS_START
   case "$PS_COMM" in screen|SCREEN) ;; *) die "bash parent is '$PS_COMM', expected screen";; esac
   [ "$(readlink -f "/proc/$SCREEN_PID/exe" 2>/dev/null)" = "$(readlink -f /usr/bin/screen)" ] || die "screen executable is not /usr/bin/screen"
   [ "$(proc_uids "$SCREEN_PID" | cut -d' ' -f1)" = "$ACCOUNT_UID" ] || die "screen not owned by $ACCOUNT"
@@ -321,10 +349,13 @@ state_load() {
 }
 state_save() { # key=value ...
   local kv tmp k
+  local -A prev=()
+  for k in "${!ST[@]}"; do prev[$k]=${ST[$k]}; done
   for kv in "$@"; do ST[${kv%%=*}]=${kv#*=}; done
-  tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
-  if ! for k in "${!ST[@]}"; do printf '%s=%s\n' "$k" "${ST[$k]}"; done | sort >"$tmp"; then rm -f "$tmp"; return 1; fi
-  mv -f "$tmp" "$STATE_DIR/state" || { rm -f "$tmp"; return 1; }
+  _state_revert() { ST=(); for k in "${!prev[@]}"; do ST[$k]=${prev[$k]}; done; }
+  tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || { _state_revert; return 1; }
+  if ! for k in "${!ST[@]}"; do printf '%s=%s\n' "$k" "${ST[$k]}"; done | sort >"$tmp"; then rm -f "$tmp"; _state_revert; return 1; fi
+  mv -f "$tmp" "$STATE_DIR/state" || { rm -f "$tmp"; _state_revert; return 1; }
 }
 phase() { state_save "phase=$1" "updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1; say "phase: $1"; }
 
@@ -336,6 +367,7 @@ REL_BIN="" REL_SHA="" READY="" READY_SHA="" SUP="$SELF_DIR/station-supervisor" S
 APP_PORT=8080 SLYNK_PORT=4009 SLYNK=1 SCREEN_NAME="asteroid" UNIT="asteroid-station.service"
 UNIT_DIR=/etc/systemd/system RELEASE_ROOT=/usr/local/lib/asteroid STATE_DIR=/var/lib/asteroid-deploy ENABLE=0 AUTO_RB=1
 CONFIRM="" EXPECT_HOST="" ASSETS_MANIFEST=""
+declare -A GIVEN=()
 need_arg() { [ "$#" -ge 2 ] || die "option $1 needs a value"; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -346,17 +378,18 @@ while [ "$#" -gt 0 ]; do
     --supervisor) need_arg "$@"; SUP=$2; shift 2;;
     --supervisor-sha256) need_arg "$@"; SUP_SHA=$2; shift 2;;
     --env-file) need_arg "$@"; ENV_FILE=$2; shift 2;;
-    --account) need_arg "$@"; ACCOUNT=$2; shift 2;;
-    --workdir) need_arg "$@"; WORKDIR=$2; shift 2;;
-    --old-exe) need_arg "$@"; OLD_EXE=$2; shift 2;;
+    --account) need_arg "$@"; ACCOUNT=$2; GIVEN[account]=1; shift 2;;
+    --workdir) need_arg "$@"; WORKDIR=$2; GIVEN[workdir]=1; shift 2;;
+    --old-exe) need_arg "$@"; OLD_EXE=$2; GIVEN[old_exe]=1; shift 2;;
+    --helper-timeout) need_arg "$@"; HELPER_TIMEOUT=$2; shift 2;;
     --old-sha256) need_arg "$@"; OLD_SHA=$2; shift 2;;
-    --app-port) need_arg "$@"; APP_PORT=$2; shift 2;;
+    --app-port) need_arg "$@"; APP_PORT=$2; GIVEN[app_port]=1; shift 2;;
     --slynk-port) need_arg "$@"; SLYNK_PORT=$2; shift 2;;
     --no-slynk) SLYNK=0; shift;;
-    --screen-name) need_arg "$@"; SCREEN_NAME=$2; shift 2;;
-    --unit-name) need_arg "$@"; UNIT=$2; shift 2;;
+    --screen-name) need_arg "$@"; SCREEN_NAME=$2; GIVEN[screen_name]=1; shift 2;;
+    --unit-name) need_arg "$@"; UNIT=$2; GIVEN[unit]=1; shift 2;;
     --unit-dir) need_arg "$@"; UNIT_DIR=$2; shift 2;;
-    --release-dir) need_arg "$@"; RELEASE_ROOT=$2; shift 2;;
+    --release-dir) need_arg "$@"; RELEASE_ROOT=$2; GIVEN[release_root]=1; shift 2;;
     --state-dir) need_arg "$@"; STATE_DIR=$2; shift 2;;
     --enable) ENABLE=1; shift;;
     --no-auto-rollback) AUTO_RB=0; shift;;
@@ -368,6 +401,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$OLD_EXE" ] || OLD_EXE="$WORKDIR/asteroid"
+[[ $HELPER_TIMEOUT =~ ^[1-9][0-9]{0,3}$ ]] || die "--helper-timeout must be a positive integer"
+compute_timeouts
 UNIT_NAME=${UNIT%.service}
 
 # ---- gates ------------------------------------------------------------------
@@ -386,6 +421,7 @@ else
 fi
 [[ $APP_PORT =~ ^[0-9]+$ && $SLYNK_PORT =~ ^[0-9]+$ ]] || die "ports must be numeric"
 [[ $UNIT =~ ^[A-Za-z0-9@_.-]+\.service$ ]] || die "--unit-name must look like NAME.service"
+UNIT_NAME=${UNIT%.service}
 [[ $ACCOUNT =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid account name"
 [[ $SCREEN_NAME =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid screen name"
 for t in python3 ss sha256sum systemctl; do command -v "$t" >/dev/null || die "required tool missing: $t"; done
@@ -462,8 +498,8 @@ preflight() {
 
   if [ "$(id -u)" -eq 0 ] || [ "$(id -u)" -eq "$ACCOUNT_UID" ]; then
     py run "$ACCOUNT" "$WORKDIR" "-" -- test -r "$WORKDIR/template" || die "account $ACCOUNT cannot read the station root"
-    if ! py run "$ACCOUNT" "$WORKDIR" "$TMPENV" STATION_CHILD_PID=0 STATION_ATTEMPT=0 "STATION_CANDIDATE_DIGEST=$REL_SHA" -- timeout "$HELPER_TIMEOUT" "$READY" pre >"$TMPD/ready.out" 2>&1; then
-      die "readiness helper 'pre' failed as $ACCOUNT (dependencies not ready for callers); output withheld, rerun it by hand"
+    if ! py run "$ACCOUNT" "$WORKDIR" "$TMPENV" STATION_CHILD_PID=0 STATION_ATTEMPT=0 "STATION_CANDIDATE_DIGEST=$REL_SHA" -- timeout -k "$HELPER_KILL_GRACE" "$HELPER_TIMEOUT" "$READY" pre >"$TMPD/ready.out" 2>&1; then
+      die "readiness helper 'pre' failed or timed out (limit ${HELPER_TIMEOUT}s plus ${HELPER_KILL_GRACE}s kill grace) as $ACCOUNT; output withheld, rerun it by hand"
     fi
     ok "readiness helper 'pre' exits 0 as $ACCOUNT"
   else
@@ -538,15 +574,18 @@ stage_all() {
   ok "release staged read-only under $REL_DIR"
   # Private rollback context: preserved executable and the old process environment.
   local tmp
+  # An existing preserved copy stays in place until a verified replacement is renamed over it.
   if [ ! -f "$STATE_DIR/old-asteroid" ] || [ "$(sha_of "$STATE_DIR/old-asteroid")" != "$OLD_SHA" ]; then
-    rm -f "$STATE_DIR/old-asteroid"
-    tmp=$(mktemp "$STATE_DIR/.old.XXXXXX"); cat "/proc/$OLD_PID/exe" >"$tmp"; chmod 0555 "$tmp"
+    tmp=$(mktemp "$STATE_DIR/.old.XXXXXX") || die "cannot create a temporary file in $STATE_DIR"
+    cat "/proc/$OLD_PID/exe" >"$tmp" || { rm -f "$tmp"; die "cannot copy the old executable"; }
+    chmod 0555 "$tmp"
     [ "$(sha_of "$tmp")" = "$OLD_SHA" ] || { rm -f "$tmp"; die "preserved old executable digest mismatch"; }
-    mv -T "$tmp" "$STATE_DIR/old-asteroid"
+    mv -T "$tmp" "$STATE_DIR/old-asteroid" || { rm -f "$tmp"; die "cannot preserve the old executable"; }
   fi
-  tmp=$(mktemp "$STATE_DIR/.env.XXXXXX"); cat "/proc/$OLD_PID/environ" >"$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$STATE_DIR/old-environ"
+  tmp=$(mktemp "$STATE_DIR/.env.XXXXXX") || die "cannot create a temporary file in $STATE_DIR"
+  { cat "/proc/$OLD_PID/environ" >"$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$STATE_DIR/old-environ"; } || { rm -f "$tmp"; die "cannot preserve the old launch environment"; }
   proc_stat "$OLD_PID" && [ "$PS_START" = "$OLD_START" ] || die "old process changed during staging"
-  install -m 0600 -o root -g root "$TMPENV" "$STATE_DIR/station.env.new"; mv -f "$STATE_DIR/station.env.new" "$STATE_DIR/station.env"
+  if ! install -m 0600 -o root -g root "$TMPENV" "$STATE_DIR/station.env.new" || ! mv -f "$STATE_DIR/station.env.new" "$STATE_DIR/station.env"; then die "cannot write $STATE_DIR/station.env"; fi
   ok "old executable and private launch context preserved in $STATE_DIR (0600/0700)"
 }
 install_unit() {
@@ -587,8 +626,8 @@ wait_gone() { # pid start seconds
 }
 stop_old() {
   proc_stat "$OLD_PID" && [ "$PS_START" = "$OLD_START" ] || die "old process changed before stop"
-  proc_stat "$SCREEN_PID" || die "old screen vanished before stop"
-  local screen_start=$PS_START
+  proc_stat "$SCREEN_PID" && [ "$PS_START" = "$SCREEN_START" ] || die "old screen changed before stop"
+  local screen_start=$SCREEN_START
   say "stopping exactly screen $SCREEN_PID (old pid $OLD_PID)"
   runuser -u "$ACCOUNT" -- screen -S "$SCREEN_PID${SCREEN_NAME_ORIG:+.$SCREEN_NAME_ORIG}" -X quit >/dev/null 2>&1 || warn "screen -X quit returned non-zero; escalating to SIGTERM"
   if ! wait_gone "$OLD_PID" "$OLD_START" 20; then
@@ -596,9 +635,17 @@ stop_old() {
     wait_gone "$OLD_PID" "$OLD_START" 20 || die "old station did not stop (pid $OLD_PID still running); no SIGKILL is used"
   fi
   wait_gone "$SCREEN_PID" "$screen_start" 10 || die "screen $SCREEN_PID still alive after the station stopped"
-  local i
-  for ((i = 0; i < 40; i++)); do if port_free "$APP_PORT"; then break; fi; sleep 0.5; done
-  port_free "$APP_PORT" || die "port $APP_PORT still bound after stopping the old station"
+  local i pc=1
+  for ((i = 0; i < 40; i++)); do
+    pc=0; port_check "$APP_PORT" || pc=$?
+    [ "$pc" = 1 ] || break
+    sleep 0.5
+  done
+  case $pc in
+    0) ;;
+    2) die "cannot inspect port $APP_PORT (ss failed); not treating it as free";;
+    *) die "port $APP_PORT still bound after stopping the old station";;
+  esac
   ok "old station and its screen are gone; port $APP_PORT is free"
 }
 wait_identity() { # port seconds
@@ -628,12 +675,29 @@ verify_new() {
   wait_identity "$APP_PORT" 120
 }
 
+# Looks for a running old station that passes full identity checks and alone owns
+# the application port. Prints "pid start screen-pid screen-start bash-pid" on success.
+# The probe runs in a subshell with logging off so a non-match leaves no record.
+find_restored() { # sets RB_EXE, RB_ARGV0 and OLD_*/SCREEN_*/BASH_*
+  local c vars
+  for c in "${ST[old_exe]}|${ST[old_argv0]}" "$FALLBACK_EXE|$FALLBACK_EXE"; do
+    [ -e "${c%%|*}" ] || continue
+    vars=$( (LOGFILE=""; verify_old "${c%%|*}" "${ST[old_sha]}" "${c#*|}" && check_listener_owner "$APP_PORT" "$OLD_PID" &&
+             echo "$OLD_PID $OLD_START $SCREEN_PID $SCREEN_START $BASH_PID") 2>/dev/null ) || continue
+    # shellcheck disable=SC2034 # RB_EXE/RB_ARGV0 are read by do_rollback
+    RB_EXE=${c%%|*} RB_ARGV0=${c#*|}
+    read -r OLD_PID OLD_START SCREEN_PID SCREEN_START BASH_PID <<<"$vars"
+    return 0
+  done
+  return 1
+}
+
 do_rollback() { # reason
   trap '' INT TERM HUP
-  say "ROLLBACK to the old screen launch: $1"
-  # Runs inside an `||` context where set -e is off: every step is checked explicitly.
+  say "ROLLBACK to the old screen launch (unit $UNIT): $1"
+  # Callers invoke this inside an `if`/`||` context where set -e is off: every step is checked explicitly.
   phase rolling-back || return 1
-  local active i p held=0 cmdrel exe_use
+  local active i p held=0 pc=0 other=0 cmdrel restored=0 tmp fdir
   active=$(systemctl is-active "$UNIT" 2>/dev/null || true)
   case "$active" in
     inactive|unknown) ;;
@@ -645,48 +709,88 @@ do_rollback() { # reason
   systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
   if [ "${ST[enabled_by_script]:-0}" = 1 ]; then
     if ! systemctl disable "$UNIT" >/dev/null 2>&1; then say "systemctl disable $UNIT failed; boot enablement remains"; phase needs-operator; return 1; fi
-    state_save enabled_by_script=0 || return 1
+    state_save enabled_by_script=0 || { say "unit disabled but the state file could not be updated"; return 1; }
   fi
   for ((i = 0; i < 60; i++)); do
     held=0
     for p in /proc/[0-9]*; do
       if [ "$(readlink "$p/exe" 2>/dev/null)" = "${ST[release_exe]:-/nonexistent}" ]; then held=1; fi
     done
-    if [ "$held" = 0 ] && port_free "$APP_PORT"; then break; fi
+    pc=0; port_check "$APP_PORT" || pc=$?
+    if [ "$held" = 0 ]; then
+      if [ "$pc" = 2 ]; then say "cannot inspect port $APP_PORT (ss failed); refusing to treat it as free"; phase needs-operator; return 1; fi
+      [ "$pc" = 0 ] && break
+      if find_restored; then restored=1; break; fi
+      # A listener that is neither the new station nor a verified old station will not clear by itself.
+      other=$((other + 1)); [ "$other" -lt 6 ] || break
+    fi
     sleep 0.5
   done
-  if [ "$held" != 0 ] || ! port_free "$APP_PORT"; then say "new station or another process still holds port $APP_PORT; operator action needed"; phase needs-operator; return 1; fi
-  # A valid old station may already be running (retry); verify rather than start a second.
-  exe_use=${ST[old_exe]}
-  if [ "$(sha_of "$exe_use")" != "${ST[old_sha]}" ]; then
-    warn "original executable changed; using the preserved copy"
-    exe_use="$STATE_DIR/old-asteroid"; [ "$(sha_of "$exe_use")" = "${ST[old_sha]}" ] || { say "preserved copy is bad"; phase needs-operator; return 1; }
+  if [ "$held" != 0 ] || { [ "$pc" != 0 ] && [ "$restored" = 0 ]; }; then
+    say "new station or another process still holds port $APP_PORT; operator action needed"; phase needs-operator; return 1
   fi
-  cmdrel=$exe_use
-  [ "$exe_use" != "${ST[old_exe]}" ] || cmdrel="./$(basename "$exe_use")"
-  # 9>&-: the restored screen must not inherit the deployment lock.
-  py relaunch "$ACCOUNT" "$WORKDIR" "$STATE_DIR/old-environ" "${ST[screen_name]}" "$cmdrel" 9>&- || { say "screen relaunch failed"; phase needs-operator; return 1; }
-  for ((i = 0; i < 40; i++)); do
-    if (verify_old "$exe_use" "${ST[old_sha]}") >/dev/null 2>&1; then break; fi
-    sleep 0.5
-  done
-  if ! (verify_old "$exe_use" "${ST[old_sha]}"); then phase needs-operator; return 1; fi
-  verify_old "$exe_use" "${ST[old_sha]}"
+  if [ "$restored" = 1 ]; then
+    ok "a verified old station already owns port $APP_PORT (pid $OLD_PID); no second launch"
+  else
+    RB_EXE=${ST[old_exe]} RB_ARGV0=${ST[old_argv0]}
+    if [ "$(sha_of "$RB_EXE" 2>/dev/null)" != "${ST[old_sha]}" ]; then
+      # The station account cannot enter the private state dir, so the fallback is a
+      # root-owned, world-readable executable under the release root; it holds no secrets.
+      warn "original executable changed or is missing; using the preserved copy at $FALLBACK_EXE"
+      RB_EXE=$FALLBACK_EXE RB_ARGV0=$FALLBACK_EXE
+      if [ ! -f "$FALLBACK_EXE" ] || [ "$(sha_of "$FALLBACK_EXE" 2>/dev/null)" != "${ST[old_sha]}" ]; then
+        [ "$(sha_of "$STATE_DIR/old-asteroid" 2>/dev/null)" = "${ST[old_sha]}" ] || { say "preserved copy in $STATE_DIR is bad"; phase needs-operator; return 1; }
+        fdir=$(dirname "$FALLBACK_EXE")
+        install -d -m 0755 -o root -g root "$RELEASE_ROOT" "$fdir" || { say "cannot create $fdir"; phase needs-operator; return 1; }
+        tmp=$(mktemp "$fdir/.stage.XXXXXX") || { say "cannot stage the fallback executable"; phase needs-operator; return 1; }
+        if ! install -m 0755 -o root -g root "$STATE_DIR/old-asteroid" "$tmp" || [ "$(sha_of "$tmp")" != "${ST[old_sha]}" ] || ! mv -T "$tmp" "$FALLBACK_EXE"; then
+          rm -f "$tmp"; say "cannot install the fallback executable"; phase needs-operator; return 1
+        fi
+      fi
+    fi
+    cmdrel=$RB_ARGV0
+    # 9>&-: the restored screen must not inherit the deployment lock.
+    py relaunch "$ACCOUNT" "$WORKDIR" "$STATE_DIR/old-environ" "${ST[screen_name]}" "$cmdrel" 9>&- || { say "screen relaunch failed"; phase needs-operator; return 1; }
+    for ((i = 0; i < 40; i++)); do
+      if find_restored; then restored=1; break; fi
+      sleep 0.5
+    done
+    if [ "$restored" != 1 ]; then say "restored process failed identity or port-ownership verification"; phase needs-operator; return 1; fi
+  fi
   wait_identity "$APP_PORT" 120 || { say "restored old station is not answering"; phase needs-operator; return 1; }
+  find_restored || { say "restored station no longer passes identity and port-ownership checks"; phase needs-operator; return 1; }
   phase rolled-back || return 1
-  ok "rolled back: old station restored under screen $SCREEN_PID"
+  ok "rolled back: old station restored under screen $SCREEN_PID (pid $OLD_PID owns port $APP_PORT)"
 }
 
 load_for_rollback() {
+  local k
   state_load || die "no deployment state in $STATE_DIR; nothing to roll back"
-  for k in old_exe old_sha workdir account app_port screen_name release_exe phase; do [ -n "${ST[$k]:-}" ] || die "state is missing $k"; done
-  OLD_EXE=${ST[old_exe]} OLD_SHA=${ST[old_sha]} WORKDIR=${ST[workdir]} ACCOUNT=${ST[account]} APP_PORT=${ST[app_port]}
+  for k in old_exe old_sha workdir account app_port screen_name release_exe phase unit; do [ -n "${ST[$k]:-}" ] || die "state is missing $k"; done
+  # Command-line selections must agree with the saved deployment.
+  local -A flag=([account]=ACCOUNT [workdir]=WORKDIR [old_exe]=OLD_EXE [app_port]=APP_PORT [unit]=UNIT [release_root]=RELEASE_ROOT [screen_name]=SCREEN_NAME)
+  for k in "${!flag[@]}"; do
+    [ -z "${GIVEN[$k]:-}" ] || [ "${!flag[$k]}" = "${ST[$k]:-}" ] || die "--${k//_/-} differs from the saved deployment (${ST[$k]:-unset}); rollback uses the saved value"
+  done
+  OLD_EXE=${ST[old_exe]} OLD_SHA=${ST[old_sha]} WORKDIR=${ST[workdir]} ACCOUNT=${ST[account]} APP_PORT=${ST[app_port]} UNIT=${ST[unit]}
+  RELEASE_ROOT=${ST[release_root]:-$RELEASE_ROOT}
+  [ -n "${ST[old_argv0]:-}" ] || ST[old_argv0]="./$(basename "$OLD_EXE")"
+  [[ $UNIT =~ ^[A-Za-z0-9@_.-]+\.service$ ]] || die "saved unit name is invalid"
+  UNIT_NAME=${UNIT%.service}
+  [[ ${ST[screen_name]} =~ ^[A-Za-z0-9._-]+$ ]] && [[ $APP_PORT =~ ^[0-9]+$ ]] && [[ $ACCOUNT =~ ^[a-z_][a-z0-9_-]*$ ]] || die "saved state holds an invalid value"
+  for k in WORKDIR OLD_EXE RELEASE_ROOT; do valid_path "${!k}" || die "saved $k is not a safe absolute path"; done
+  valid_path "${ST[release_exe]}" || die "saved release_exe is not a safe absolute path"
+  valid_hex "$OLD_SHA" || die "saved old digest is invalid"
   ACCOUNT_UID=$(id -u "$ACCOUNT") || die "account $ACCOUNT from state does not exist"
   [ -f "$STATE_DIR/old-environ" ] && [ -f "$STATE_DIR/old-asteroid" ] || die "preserved launch context is missing"
+  FALLBACK_EXE="$RELEASE_ROOT/rollback-${OLD_SHA:0:12}/asteroid"
 }
 
 take_lock() {
-  install -d -m 0700 "$STATE_DIR"
+  # Check an existing directory before install -d can silently change its mode.
+  [ -e "$STATE_DIR" ] || install -d -m 0700 "$STATE_DIR" || die "cannot create $STATE_DIR"
+  [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] && [ "$(stat -c '%a %u' "$STATE_DIR")" = "700 $EUID" ] ||
+    die "$STATE_DIR must be a real directory, mode 0700, owned by the user running this script (it holds the launch environment)"
   LOGFILE="$STATE_DIR/deploynew.log"
   exec 9>"$STATE_DIR/lock"
   flock -n 9 || die "another deploynew.sh run holds $STATE_DIR/lock"
@@ -704,7 +808,7 @@ refuse_inside_old_session() {
 # ---- commands -------------------------------------------------------------------
 cmd_check() {
   preflight
-  say "CHECK PASSED: apply would proceed. Nothing was changed."
+  say "Preflight finished. Check any warnings or skipped checks. The station and unit were not changed."
 }
 cmd_apply() {
   take_lock
@@ -720,15 +824,21 @@ cmd_apply() {
   refuse_inside_old_session
   trap '' HUP
   state_save "workdir=$WORKDIR" "account=$ACCOUNT" "old_exe=$OLD_EXE" "old_sha=$OLD_SHA" "app_port=$APP_PORT" \
+    "old_argv0=./$(basename "$OLD_EXE")" "release_root=$RELEASE_ROOT" "unit_dir=$UNIT_DIR" \
     "screen_name=${SCREEN_NAME_ORIG:-$SCREEN_NAME}" "release_exe=$(set_release_paths; echo "$REL_EXE")" "release_sha=$REL_SHA" \
-    "unit=$UNIT" "old_pid=$OLD_PID" "enabled_by_script=0"
+    "unit=$UNIT" "old_pid=$OLD_PID" "old_start=$OLD_START" "screen_pid=$SCREEN_PID" "screen_start=$SCREEN_START" \
+    "bash_pid=$BASH_PID" "bash_start=$BASH_START" "enabled_by_script=0" "boot_prior=" || die "cannot write deployment state in $STATE_DIR"
+  FALLBACK_EXE="$RELEASE_ROOT/rollback-${OLD_SHA:0:12}/asteroid"
   stage_all
   install_unit
-  phase staged
-  # Final identity of the exact old process, then the point of no return.
+  phase staged || die "cannot record phase staged"
+  # Final identity: the process, bash, and screen must be those recorded during staging.
+  local s_pid=$OLD_PID s_start=$OLD_START s_scr=$SCREEN_PID s_scrst=$SCREEN_START s_bash=$BASH_PID s_bashst=$BASH_START
   verify_old "$OLD_EXE" "$OLD_SHA"
+  [ "$OLD_PID $OLD_START $SCREEN_PID $SCREEN_START $BASH_PID $BASH_START" = "$s_pid $s_start $s_scr $s_scrst $s_bash $s_bashst" ] ||
+    die "the old process or its screen changed since staging; nothing was stopped (rerun apply)"
   check_listener_owner "$APP_PORT" "$OLD_PID"
-  phase stopping-old
+  phase stopping-old || die "cannot record phase stopping-old; nothing was stopped"
   local failed=0 why=""
   if ! (stop_old); then failed=1; why="old station did not stop cleanly"; fi
   if [ "$failed" = 0 ]; then
@@ -740,16 +850,37 @@ cmd_apply() {
   if [ "$failed" = 0 ]; then
     if verify_new; then
       local enable_rc=0
+      local enable_msg="" boot_now
       if [ "$ENABLE" = 1 ]; then
-        systemctl enable "$UNIT" >/dev/null 2>&1 || enable_rc=$?
-        if [ "$enable_rc" = 0 ]; then state_save enabled_by_script=1 || enable_rc=1; fi
+        local prior
+        prior=$(systemctl is-enabled "$UNIT" 2>/dev/null || true)
+        if [ "$prior" = enabled ]; then
+          state_save "boot_prior=enabled" || true
+          enable_msg="$UNIT was already enabled for boot before this run; left as found and rollback will not disable it"
+        elif systemctl enable "$UNIT" >/dev/null 2>&1; then
+          if state_save "boot_prior=${prior:-unknown}" enabled_by_script=1; then
+            enable_msg="enabled for boot by this run (rollback will disable it)"
+          elif systemctl disable "$UNIT" >/dev/null 2>&1; then
+            enable_msg="boot enablement was undone because this run could not record it; the unit is NOT enabled for boot"
+            enable_rc=1
+          else
+            enable_msg="the unit IS enabled for boot but this run could not record that; rollback will not disable it, so run: systemctl disable $UNIT"
+            enable_rc=1
+          fi
+        else
+          enable_msg="systemctl enable failed"
+          enable_rc=1
+        fi
       fi
-      phase complete
+      boot_now=$(systemctl is-enabled "$UNIT" 2>/dev/null || true)
+      if ! phase complete; then
+        die "station verified and running, but the state file could not be updated (still phase $(cat "$STATE_DIR/state" 2>/dev/null | sed -n 's/^phase=//p')); boot state: ${boot_now:-unknown}. ${enable_msg} Inspect $STATE_DIR before any retry; roll back with: $0 rollback --confirm $PRODUCTION_HOST"
+      fi
       if [ "$enable_rc" != 0 ]; then
         state_save enable_failed=1 || true
-        die "DEPLOYED and running (phase complete), but --enable FAILED (status $enable_rc); the unit is not enabled for boot. Enable it by hand or roll back: $0 rollback --confirm $PRODUCTION_HOST"
+        die "DEPLOYED and running (phase complete), but --enable did not complete: $enable_msg. Boot state now: ${boot_now:-unknown}. Roll back with: $0 rollback --confirm $PRODUCTION_HOST"
       fi
-      ok "DEPLOYED: release ${REL_SHA:0:12} under $UNIT. Not enabled for boot unless --enable was given. Roll back with: $0 rollback --confirm $PRODUCTION_HOST"
+      ok "DEPLOYED: release ${REL_SHA:0:12} under $UNIT. Boot state: ${boot_now:-unknown}${enable_msg:+; $enable_msg}. Roll back with: $0 rollback --confirm $PRODUCTION_HOST"
       return 0
     fi
     failed=1; why="new station failed verification"
@@ -765,11 +896,12 @@ cmd_apply() {
 cmd_rollback() {
   take_lock
   load_for_rollback
-  [ "${ST[phase]}" != rolled-back ] || die "already rolled back"
-  do_rollback "operator request"
+  # Safe to repeat: an already-restored station is verified, not relaunched.
+  do_rollback "operator request" || die "rollback did not complete; phase $(sed -n 's/^phase=//p' "$STATE_DIR/state" 2>/dev/null). Old context: $STATE_DIR"
 }
 cmd_status() {
   if [ -f "$STATE_DIR/state" ]; then sed -e '/^$/d' "$STATE_DIR/state"; else echo "no deployment state in $STATE_DIR"; fi
+  if state_load 2>/dev/null && [ -z "${GIVEN[unit]:-}" ] && [ -n "${ST[unit]:-}" ]; then UNIT=${ST[unit]}; fi
   systemctl show -p LoadState,ActiveState,SubState,MainPID,UnitFileState "$UNIT" 2>/dev/null || true
 }
 

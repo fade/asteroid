@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export POLICY_ROOT="$ROOT" PYTHONDONTWRITEBYTECODE=1
 exec python3 - "$@" <<'PY'
 import hashlib
@@ -29,7 +29,7 @@ loader.exec_module(sup)
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="station-policy-", dir="/tmp/opencode")
+        self.temp = tempfile.TemporaryDirectory(prefix="station-policy-")
         self.base = Path(self.temp.name)
         self.runtime = self.base / "run"
         self.runtime.mkdir(mode=0o700)

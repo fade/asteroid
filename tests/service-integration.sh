@@ -36,7 +36,9 @@
 #   source_tree, source_files {relative path: SHA-256}, build_directory,
 #   build_inputs (nonempty object), candidate, candidate_sha256, built_utc,
 #   rollback, rollback_sha256, rollback_recipe, rollback_recipe_sha256.
-# Include all six changed source/script paths in source_files. Build in a fresh
+# source_files must name at least the six paths the tracer requires; list every
+# source or script path that went into the executable to make the record a complete
+# build inventory. Build in a fresh
 # isolated copy: build-asteroid.lisp saves "./asteroid" and calls -main without
 # arguments. There is no supported CLI readiness or no-start flag to invoke.
 # Radiance database settings are saved at build time, so the build must use the
@@ -634,7 +636,9 @@ def execute(inputs, scope, build, runtime, account, environment, ready_until):
         monitor.drain()
         require(time.time() < min(ready_until, utc(scope["expires_utc"])),
                 "qualification or authorisation expired before launch")
-        # The UUID unit name is exclusively ours even if the start reply times out.
+        # The generated UUID unit name is unique; cleanup after a timed-out start reply
+        # acts only on a unit whose description matches and, when reported, whose
+        # invocation ID matches.
         launched = True
         rc, _ = command(args, 10)
         require(rc == 0, "transient candidate unit was not accepted")
