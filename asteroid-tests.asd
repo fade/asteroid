@@ -16,6 +16,7 @@ framework dependency doesn't bloat the production binary."
                (:file "url-helpers")
                (:file "stream-config")
                (:file "scheduler")
+               (:file "operational-events")
                (:file "authorization")
                (:file "registration")
                (:file "account-security")

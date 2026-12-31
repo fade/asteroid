@@ -1,40 +1,32 @@
 ;;;; SPDX-License-Identifier: AGPL-3.0-or-later
 ;;;; tests/stream-config.lisp
 ;;;;
-;;;; Behavioral tests for the env-var-driven stream-URL configuration logic.
-;;;; Each test sets the relevant env vars via WITH-ENV-VARS, captures
-;;;; *standard-output*, and asserts on the produced banner text.
+;;;; Behavioural tests for safe stream-URL scheme diagnostics.
 
 (in-package :asteroid-tests)
 
 (defun run-check-stream-url-scheme-with-env (bindings)
-  "Helper: run asteroid::check-stream-url-scheme with the given env BINDINGS
-   and return the captured *standard-output* as a string."
+  "Return safe scheme events at the debug threshold for the supplied environment."
   (call-with-env-vars bindings
     (lambda ()
-      (with-output-to-string (out)
-        (let ((*standard-output* out))
-          (asteroid::check-stream-url-scheme))))))
+      (with-env-vars (("ASTEROID_LOG_LEVEL" "debug"))
+        (nth-value 0 (call-capturing-operational-event #'asteroid::check-stream-url-scheme))))))
 
 (define-test check-stream-url-scheme/match
-  "When STATION_URL and ASTEROID_STREAM_URL share a scheme, log a one-line
-   confirmation and no warning."
   (let ((out (run-check-stream-url-scheme-with-env
-              '(("STATION_URL" . "https://asteroid.radio")
-                ("ASTEROID_STREAM_URL" . "https://ice.asteroid.radio")))))
-    (true  (search "schemes match" out))
-    (false (search "WARNING" out))))
+              '(("STATION_URL" . "https://user:station-CANARY@station.invalid")
+                ("ASTEROID_STREAM_URL" . "https://user:stream-CANARY@stream.invalid")))))
+    (true (search "severity=debug component=stream event=stream.scheme reason=match" out))
+    (false (search "CANARY" out))
+    (is = 1 (count #\Newline out))))
 
 (define-test check-stream-url-scheme/mismatch
-  "When schemes disagree, emit a prominent warning that names both URLs."
   (let ((out (run-check-stream-url-scheme-with-env
-              '(("STATION_URL" . "https://asteroid.radio")
-                ("ASTEROID_STREAM_URL" . "http://ice.asteroid.radio")))))
-    (true (search "WARNING"          out))
-    (true (search "scheme mismatch"  out))
-    (true (search "https://asteroid.radio"     out))
-    (true (search "http://ice.asteroid.radio"  out))
-    (true (search "mixed-content"    out))))
+              '(("STATION_URL" . "https://user:station-CANARY@station.invalid")
+                ("ASTEROID_STREAM_URL" . "http://user:stream-CANARY@stream.invalid")))))
+    (true (search "severity=warn component=stream event=stream.scheme reason=mismatch" out))
+    (false (search "CANARY" out))
+    (is = 1 (count #\Newline out))))
 
 (define-test check-stream-url-scheme/either-unset
   "When STATION_URL or ASTEROID_STREAM_URL is unset, no-op (no output)."
@@ -57,16 +49,12 @@
     (is equal "" out)))
 
 (define-test check-stream-url-scheme/malformed
-  "When either env var lacks ://, warn but don't crash."
-  ;; malformed STATION_URL
-  (let ((out (run-check-stream-url-scheme-with-env
-              '(("STATION_URL" . "asteroid.radio")
-                ("ASTEROID_STREAM_URL" . "https://ice.asteroid.radio")))))
-    (true (search "WARNING"   out))
-    (true (search "malformed" out)))
-  ;; malformed ASTEROID_STREAM_URL
-  (let ((out (run-check-stream-url-scheme-with-env
-              '(("STATION_URL" . "https://asteroid.radio")
-                ("ASTEROID_STREAM_URL" . "ice.asteroid.radio")))))
-    (true (search "WARNING"   out))
-    (true (search "malformed" out))))
+  (dolist (bindings
+           '((("STATION_URL" . "station-CANARY")
+              ("ASTEROID_STREAM_URL" . "https://stream.invalid"))
+             (("STATION_URL" . "https://station.invalid")
+              ("ASTEROID_STREAM_URL" . "stream-CANARY"))))
+    (let ((out (run-check-stream-url-scheme-with-env bindings)))
+      (true (search "severity=warn component=stream event=stream.scheme reason=malformed" out))
+      (false (search "CANARY" out))
+      (is = 1 (count #\Newline out)))))

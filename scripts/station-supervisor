@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Own one foreground station and its retry ledger.
+
+The readiness executable receives `pre` or `post`, with STATION_CHILD_PID,
+STATION_ATTEMPT, and STATION_CANDIDATE_DIGEST in its environment. Exit 0 means
+ready, 75 means retryable, and 78 means terminal configuration or conflict.
+Other helper exits are terminal failures. Child exit 78 is terminal; all other
+unsolicited child exits, including zero, consume the automatic retry policy.
+
+Use the same options for ExecStart and ExecStartPost (`await-ready`), with
+INVOCATION_ID and MAINPID supplied by the manager. RuntimeDirectory must already
+exist, belong to the service account, and have mode 0700. Restart=no and manager
+cgroup cleanup are required; SIGKILL cannot be handled by this process.
+Supply every application port, explicit Slynk state, and every preserved legacy
+executable. The deployment inventory must establish that manual, screen, and
+replacement stations all run as the same designated account as this supervisor,
+without UID changes. Readable /proc UID metadata scopes executable checks to
+that account; unknown ownership, mixed station UIDs, or hidden station-account
+executables are terminal ambiguities. Other accounts are outside that executable
+inventory, but configured application-port conflicts remain account-independent.
+This requires /proc visibility of the designated account, without hidepid rules
+that conceal its processes. No command-line or environment inspection is used.
+The manager startup timeout must exceed four pre/post/cleanup budgets plus
+three retry delays and scheduling margin. Observer timeouts are not retry resets.
+"""
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+
+class Refusal(Exception):
+    """Report a fixed, non-sensitive refusal reason."""
+
+
+class RetryBudget:
+    def __init__(self):
+        self.attempts = []
+
+    def propose(self, failure):
+        proposed = failure + 10
+        self.attempts = [t for t in self.attempts if proposed - t < 300]
+        if len(self.attempts) >= 3:
+            return None
+        self.attempts.append(proposed)
+        return proposed
+
+
+def event(name, **fields):
+    print("event=" + name + "".join(f" {key}={value}" for key, value in fields.items()),
+          flush=True)
+
+
+def process_identity(pid):
+    # The final ')' delimits comm, which may itself contain spaces or parentheses.
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    fields = raw[raw.rfind(")") + 2:].split()
+    if fields[0] in ("Z", "X"):
+        raise ProcessLookupError()
+    return {"start": int(fields[19]), "parent": int(fields[1]),
+            "cgroup": Path(f"/proc/{pid}/cgroup").read_text()}
+
+
+def digest_fd(fd):
+    result = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        data = os.read(fd, 1024 * 1024)
+        if not data:
+            return result.hexdigest()
+        result.update(data)
+
+
+def checked_file(fd):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+        raise Refusal("unsafe-runtime-file")
+    return info
+
+
+class Runtime:
+    def __init__(self, path):
+        absolute = Path(path)
+        if not absolute.is_absolute() or absolute.resolve() != absolute:
+            raise Refusal("unsafe-runtime-path")
+        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.lock = None
+        try:
+            info = os.fstat(self.fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refusal("unsafe-runtime-directory")
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def acquire(self):
+        try:
+            self.lock = os.open("station.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                0o600, dir_fd=self.fd)
+        except OSError:
+            raise Refusal("unsafe-station-lock") from None
+        checked_file(self.lock)
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("station-already-supervised") from None
+
+    def clear(self):
+        try:
+            os.unlink("ready.json", dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+
+    def publish(self, name, data):
+        temporary = ".publish-" + uuid.uuid4().hex
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=self.fd)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(data, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(temporary, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+
+    def read(self, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        try:
+            info = checked_file(fd)
+            if info.st_size > 8192:
+                raise Refusal("invalid-marker")
+            data = os.read(fd, 8193)
+            return json.loads(data)
+        finally:
+            os.close(fd)
+
+    def locked_by(self, pid):
+        fd = os.open("station.lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.fd)
+        try:
+            lock = checked_file(fd)
+            for entry in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    info = entry.stat()
+                    if (info.st_dev, info.st_ino) != (lock.st_dev, lock.st_ino):
+                        continue
+                    details = Path(f"/proc/{pid}/fdinfo/{entry.name}").read_text()
+                    if re.search(rf"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+{pid}\s",
+                                 details, re.MULTILINE):
+                        return True
+                except FileNotFoundError:
+                    continue
+            return False
+        finally:
+            os.close(fd)
+
+    def close(self):
+        if self.lock is not None:
+            os.close(self.lock)
+        os.close(self.fd)
+
+
+def open_candidate(path):
+    if not Path(path).is_absolute():
+        raise Refusal("candidate-must-be-absolute")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+            raise Refusal("candidate-not-executable")
+        if os.pread(fd, 4, 0) != b"\x7fELF":
+            raise Refusal("candidate-must-be-native-executable")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def process_uids(entry):
+    with (entry / "status").open() as stream:
+        for line in stream:
+            if line.startswith("Uid:"):
+                fields = line.split()[1:]
+                if len(fields) != 4 or not all(field.isdecimal() for field in fields):
+                    raise Refusal("process-owner-unavailable")
+                return tuple(int(field) for field in fields)
+    raise Refusal("process-owner-unavailable")
+
+
+def guard_identity(candidate_fd, legacy):
+    station_uid = os.getuid()
+    if os.getresuid() != (station_uid,) * 3:
+        raise Refusal("station-account-ambiguous")
+    identities = {(os.fstat(candidate_fd).st_dev, os.fstat(candidate_fd).st_ino)}
+    for path in legacy:
+        info = os.stat(path)
+        identities.add((info.st_dev, info.st_ino))
+    # /proc directory ownership is not the process UID for every dumpability state.
+    # Use real/effective/saved/filesystem UIDs, then compare executable inodes.
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal() or int(entry.name) == os.getpid():
+            continue
+        try:
+            try:
+                owners = process_uids(entry)
+            except PermissionError:
+                raise Refusal("process-owner-unavailable") from None
+            if station_uid not in owners:
+                continue
+            if owners != (station_uid,) * 4:
+                raise Refusal("process-owner-ambiguous")
+            before = process_identity(int(entry.name))
+            try:
+                info = (entry / "exe").stat()
+            except FileNotFoundError:
+                # A missing executable is harmless only after confirmed exit.
+                process_identity(int(entry.name))
+                raise Refusal("process-identity-unavailable") from None
+            if (process_identity(int(entry.name))["start"] != before["start"]
+                    or process_uids(entry) != owners):
+                raise Refusal("process-owner-changed")
+            if (info.st_dev, info.st_ino) in identities:
+                raise Refusal("legacy-station-running")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            raise Refusal("process-identity-unavailable") from None
+
+
+def guard_ports(config):
+    ports = list(config.app_port)
+    if config.slynk_enabled:
+        if config.slynk_port is None:
+            raise Refusal("missing-slynk-port")
+        ports.append(config.slynk_port)
+    for port in ports:
+        # Wildcard bind checks both loopback and non-loopback listeners without
+        # contacting a dependency or obtaining ownership by killing a listener.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("0.0.0.0", port))
+            except OSError:
+                raise Refusal("app-port-unavailable") from None
+        if socket.has_ipv6:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    probe.bind(("::", port))
+                except OSError as error:
+                    if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                        raise Refusal("app-port-unavailable") from None
+
+
+def exited(process):
+    # Do not reap yet: retaining the leader PID prevents process-group ID reuse
+    # until all signals to the owned group have completed.
+    result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if result is None:
+        return None
+    return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+
+
+def terminate_owned(process, timeout):
+    if process is None:
+        return None
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + timeout
+    while exited(process) is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return process.wait(timeout=2)
+
+
+class Supervisor:
+    def __init__(self, config, *, clock=time.monotonic, retry_wait=None):
+        self.config = config
+        self.clock = clock
+        self.stopping = threading.Event()
+        self.retry_wait = retry_wait or self.stopping.wait
+        self.child = None
+        self.helper = None
+        self.runtime = None
+        self.candidate_fd = None
+        self.digest = None
+        self.attempt = 0
+        self.token = None
+        self.stop_deadline = None
+        self.invocation = os.environ.get("INVOCATION_ID", "")
+
+    def stop(self, signum, frame):
+        if self.stop_deadline is None:
+            self.stop_deadline = time.monotonic() + self.config.stop_timeout
+        self.stopping.set()
+
+    def cleanup_timeout(self):
+        if self.stop_deadline is not None:
+            return max(0, self.stop_deadline - time.monotonic())
+        return self.config.stop_timeout
+
+    def metadata(self):
+        identity = process_identity(os.getpid())
+        return {"invocation_id": self.invocation, "supervisor_pid": os.getpid(),
+                "supervisor_start": identity["start"], "cgroup": identity["cgroup"],
+                "attempt": self.attempt, "token": self.token,
+                "candidate_digest": self.digest}
+
+    def preflight(self, stage):
+        env = dict(os.environ, STATION_CHILD_PID=str(self.child.pid if self.child else 0),
+                   STATION_ATTEMPT=str(self.attempt), STATION_CANDIDATE_DIGEST=self.digest)
+        self.helper = subprocess.Popen([self.config.readiness, stage], env=env,
+                                       start_new_session=True)
+        deadline = time.monotonic() + self.config.helper_timeout
+        try:
+            while not self.stopping.is_set():
+                if self.child and exited(self.child) is not None:
+                    status = exited(self.child)
+                    event("child.exit", status=status)
+                    return 78 if status == 78 else 75
+                status = exited(self.helper)
+                if status is not None:
+                    event("readiness.exit", stage=stage, status=status)
+                    return status if status in (0, 75, 78) else 1
+                if time.monotonic() >= deadline:
+                    event("readiness.timeout", stage=stage)
+                    return 75
+                self.stopping.wait(0.02)
+            return 0
+        finally:
+            status = terminate_owned(self.helper, self.cleanup_timeout())
+            event("readiness.reaped", stage=stage, status=status)
+            self.helper = None
+
+    def clear_child(self):
+        try:
+            self.runtime.clear()
+        finally:
+            if self.child is not None:
+                status = terminate_owned(self.child, self.cleanup_timeout())
+                event("child.reaped", status=status)
+                self.child = None
+
+    def attempt_once(self):
+        self.runtime.clear()
+        self.attempt += 1
+        self.token = uuid.uuid4().hex
+        self.runtime.publish("attempt.json", self.metadata())
+        if digest_fd(self.candidate_fd) != self.digest:
+            raise Refusal("candidate-changed")
+        guard_identity(self.candidate_fd, self.config.legacy_executable)
+        guard_ports(self.config)
+        status = self.preflight("pre")
+        if status or self.stopping.is_set():
+            return status
+        # Repeat admission immediately before exec; bind-race exit 78 remains
+        # the application's responsibility after this last check.
+        guard_identity(self.candidate_fd, self.config.legacy_executable)
+        guard_ports(self.config)
+        if self.stopping.is_set():
+            return 0
+        self.child = subprocess.Popen(
+            [f"/proc/self/fd/{self.candidate_fd}", *self.config.child_args],
+            executable=f"/proc/self/fd/{self.candidate_fd}",
+            pass_fds=(self.candidate_fd,), start_new_session=True)
+        try:
+            child_info = os.stat(f"/proc/{self.child.pid}/exe")
+        except FileNotFoundError:
+            status = exited(self.child)
+            if status is None:
+                raise Refusal("child-executable-unavailable") from None
+            event("child.exit", status=status)
+            self.clear_child()
+            return 78 if status == 78 else 75
+        candidate_info = os.fstat(self.candidate_fd)
+        if (child_info.st_dev, child_info.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
+            raise Refusal("child-executable-mismatch")
+        event("child.started", pid=self.child.pid, attempt=self.attempt)
+        status = self.preflight("post")
+        if status or self.stopping.is_set():
+            self.clear_child()
+            return status
+        if exited(self.child) is not None:
+            status = exited(self.child)
+            event("child.exit", status=status)
+            self.clear_child()
+            return 78 if status == 78 else 75
+        marker = self.metadata()
+        try:
+            child_start = process_identity(self.child.pid)["start"]
+        except (FileNotFoundError, ProcessLookupError):
+            status = exited(self.child)
+            if status is None:
+                raise Refusal("child-identity-unavailable") from None
+            event("child.exit", status=status)
+            self.clear_child()
+            return 78 if status == 78 else 75
+        marker.update(child_pid=self.child.pid, child_start=child_start)
+        self.runtime.publish("ready.json", marker)
+        event("station.ready", attempt=self.attempt)
+        while not self.stopping.is_set():
+            status = exited(self.child)
+            if status is not None:
+                event("child.exit", status=status)
+                self.clear_child()
+                return 78 if status == 78 else 75
+            self.stopping.wait(0.02)
+        self.clear_child()
+        return 0
+
+    def run(self):
+        handlers = {s: signal.signal(s, self.stop) for s in (signal.SIGTERM, signal.SIGINT)}
+        handlers[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        result = 1
+        acquired = False
+        try:
+            if not re.fullmatch("[0-9a-fA-F]{32}", self.invocation):
+                raise Refusal("missing-manager-invocation")
+            if not Path(self.config.readiness).is_absolute():
+                raise Refusal("readiness-must-be-absolute")
+            self.runtime = Runtime(self.config.runtime_dir)
+            self.runtime.acquire()
+            acquired = True
+            self.runtime.clear()
+            self.candidate_fd = open_candidate(self.config.candidate)
+            self.digest = digest_fd(self.candidate_fd)
+            budget = RetryBudget()
+            while not self.stopping.is_set():
+                status = self.attempt_once()
+                if self.stopping.is_set():
+                    result = 0
+                    break
+                if status != 75:
+                    result = 78 if status == 78 else 1
+                    break
+                failure = self.clock()
+                proposed = budget.propose(failure)
+                if proposed is None:
+                    event("station.failed", reason="retry-budget-exhausted")
+                    break
+                event("station.retry", delay=10)
+                if self.retry_wait(max(0, proposed - self.clock())):
+                    result = 0
+                    break
+                # Charge the actual automatic attempt, not its scheduling time.
+                actual = self.clock()
+                budget.attempts[-1] = actual
+                budget.attempts = [t for t in budget.attempts if actual - t < 300]
+            else:
+                result = 0
+        except Refusal as error:
+            event("station.refused", reason=str(error))
+            result = 78
+        except (OSError, ValueError, subprocess.SubprocessError):
+            event("station.failed", reason="supervisor-operation-failed")
+            result = 1
+        finally:
+            try:
+                if acquired:
+                    try:
+                        self.clear_child()
+                        self.runtime.publish("terminal.json",
+                                             {"invocation_id": self.invocation,
+                                              "supervisor_pid": os.getpid(), "status": result})
+                    except (OSError, subprocess.SubprocessError):
+                        event("station.failed", reason="supervisor-cleanup-failed")
+                        result = 1
+            finally:
+                if self.runtime is not None:
+                    self.runtime.close()
+                if self.candidate_fd is not None:
+                    os.close(self.candidate_fd)
+                for signum, handler in handlers.items():
+                    signal.signal(signum, handler)
+        return result
+
+
+def await_ready(config):
+    runtime = None
+    candidate_fd = None
+    try:
+        invocation = os.environ.get("INVOCATION_ID", "")
+        if not re.fullmatch("[0-9a-fA-F]{32}", invocation):
+            raise Refusal("missing-manager-invocation")
+        mainpid = int(os.environ.get("MAINPID", "0"))
+        if mainpid <= 1 or mainpid == os.getpid():
+            raise Refusal("missing-manager-mainpid")
+        original = process_identity(mainpid)
+        own_cgroup = Path("/proc/self/cgroup").read_text()
+        if original["cgroup"] != own_cgroup:
+            raise Refusal("wrong-supervisor-cgroup")
+        runtime = Runtime(config.runtime_dir)
+        candidate_fd = open_candidate(config.candidate)
+        digest = digest_fd(candidate_fd)
+        deadline = time.monotonic() + config.startup_timeout
+        while time.monotonic() < deadline:
+            current = process_identity(mainpid)
+            if current != original:
+                raise Refusal("supervisor-identity-changed")
+            try:
+                marker = runtime.read("ready.json")
+                attempt = runtime.read("attempt.json")
+            except FileNotFoundError:
+                time.sleep(0.02)
+                continue
+            if isinstance(marker, dict) and marker.get("invocation_id") != invocation:
+                time.sleep(0.02)
+                continue
+            if (isinstance(marker, dict) and isinstance(attempt, dict)
+                    and type(marker.get("attempt")) is int and marker["attempt"] >= 1
+                    and type(attempt.get("attempt")) is int
+                    and marker["attempt"] < attempt["attempt"]):
+                time.sleep(0.02)
+                continue
+            if (not isinstance(marker, dict) or not isinstance(attempt, dict)
+                    or marker.get("invocation_id") != invocation
+                    or marker.get("supervisor_pid") != mainpid
+                    or marker.get("supervisor_start") != original["start"]
+                    or marker.get("cgroup") != own_cgroup
+                    or marker.get("candidate_digest") != digest
+                    or type(marker.get("attempt")) is not int or marker["attempt"] < 1
+                    or any(marker.get(key) != value for key, value in attempt.items())
+                    or not re.fullmatch("[0-9a-f]{32}", marker.get("token", ""))):
+                raise Refusal("stale-or-invalid-marker")
+            if not runtime.locked_by(mainpid):
+                raise Refusal("supervisor-lock-not-held")
+            child = marker["child_pid"]
+            if type(child) is not int or child <= 1:
+                raise Refusal("invalid-child-pid")
+            try:
+                info = process_identity(child)
+            except (FileNotFoundError, ProcessLookupError):
+                time.sleep(0.02)
+                continue
+            if (info["parent"] != mainpid or info["start"] != marker["child_start"]
+                    or info["cgroup"] != own_cgroup):
+                raise Refusal("child-identity-mismatch")
+            try:
+                child_fd = os.open(f"/proc/{child}/exe", os.O_RDONLY)
+            except FileNotFoundError:
+                time.sleep(0.02)
+                continue
+            try:
+                child_file, candidate_file = os.fstat(child_fd), os.fstat(candidate_fd)
+                if ((child_file.st_dev, child_file.st_ino)
+                        != (candidate_file.st_dev, candidate_file.st_ino)
+                        or digest_fd(child_fd) != digest):
+                    raise Refusal("child-digest-mismatch")
+            finally:
+                os.close(child_fd)
+            # Recheck after hashing so a previous attempt cannot complete a start.
+            try:
+                if (runtime.read("ready.json") != marker
+                        or runtime.read("attempt.json") != attempt
+                        or process_identity(child) != info):
+                    time.sleep(0.02)
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                time.sleep(0.02)
+                continue
+            if process_identity(mainpid) != original or not runtime.locked_by(mainpid):
+                raise Refusal("supervisor-identity-changed")
+            event("observer.ready")
+            return 0
+        raise Refusal("startup-deadline")
+    except (Refusal, OSError, ValueError, KeyError, TypeError):
+        event("observer.failed", reason="readiness-not-established")
+        return 1
+    finally:
+        if candidate_fd is not None:
+            os.close(candidate_fd)
+        if runtime is not None:
+            runtime.close()
+
+
+def positive_seconds(value):
+    result = float(value)
+    if not math.isfinite(result) or result <= 0 or result > 3600:
+        raise argparse.ArgumentTypeError("expected finite seconds in (0, 3600]")
+    return result
+
+
+def port_number(value):
+    result = int(value)
+    if not 1 <= result <= 65535:
+        raise argparse.ArgumentTypeError("expected port in [1, 65535]")
+    return result
+
+
+def parse_args(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    mode = "run"
+    if args and args[0] == "await-ready":
+        mode = args.pop(0)
+    child_args = []
+    if "--" in args:
+        index = args.index("--")
+        child_args, args = args[index + 1:], args[:index]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime-dir", required=True)
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--readiness", required=True)
+    parser.add_argument("--legacy-executable", action="append", default=[])
+    parser.add_argument("--app-port", type=port_number, action="append", required=True)
+    slynk = parser.add_mutually_exclusive_group(required=True)
+    slynk.add_argument("--slynk-enabled", action="store_true")
+    slynk.add_argument("--slynk-disabled", action="store_true")
+    parser.add_argument("--slynk-port", type=port_number)
+    parser.add_argument("--helper-timeout", type=positive_seconds, default=30)
+    parser.add_argument("--stop-timeout", type=positive_seconds, default=29)
+    parser.add_argument("--startup-timeout", type=positive_seconds)
+    config = parser.parse_args(args)
+    if config.stop_timeout > 29:
+        parser.error("--stop-timeout must leave margin inside the manager's 30 seconds")
+    if config.startup_timeout is None:
+        config.startup_timeout = 4 * (2 * config.helper_timeout + 3 * config.stop_timeout + 6) + 60
+    config.mode, config.child_args = mode, child_args
+    return config
+
+
+def main():
+    config = parse_args()
+    return await_ready(config) if config.mode == "await-ready" else Supervisor(config).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

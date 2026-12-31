@@ -11,7 +11,9 @@
 
 (defun call-protected-account-route (endpoint method token session &key (active t))
   "Return status, mutation/lookup counts, rendered bindings, and Allow header."
-  (let ((mutations 0) (lookups 0) (rendered nil))
+  (let ((mutations 0) (lookups 0) (rendered nil)
+        (fields (alexandria:alist-hash-table '(("username" . "target"))
+                                           :test 'equal)))
     (call-with-account-actor
      :admin "api/asteroid/account-test"
      (lambda ()
@@ -30,8 +32,8 @@
              (lambda (id) (declare (ignore id)) (incf mutations) t))
             (asteroid::update-user-role
              (lambda (&rest arguments) (declare (ignore arguments)) (incf mutations) t))
-            (dm:field
-             (lambda (&rest arguments) (declare (ignore arguments)) "target"))
+            (dm:field-table
+             (lambda (user) (declare (ignore user)) fields))
             (asteroid::fixed-window-check
              (lambda (&rest arguments) (declare (ignore arguments)) t))
             (asteroid::load-template (lambda (name) name))

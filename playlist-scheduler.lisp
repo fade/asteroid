@@ -56,7 +56,7 @@
            (handler-case
                (progn (liquidsoap-command command) t)
              (stream-connectivity-error (e)
-               (log:warn "Scheduler could not send ~a: ~a" command e)
+               (report-background-condition-failure :scheduler :connectivity e)
                nil))))
     (let ((reload-ok nil)
           (skip-ok nil))

@@ -7,7 +7,8 @@
   "Call THUNK with real account gates and synthetic stored-account boundaries."
   (let ((current-user (fdefinition 'asteroid::get-current-user))
         (role-check (fdefinition 'asteroid::user-has-role-p))
-        (session (make-hash-table :test 'equal)))
+        (session (make-hash-table :test 'equal))
+        (fields (alexandria:alist-hash-table account :test 'equal)))
     (setf (gethash "user-id" session) id)
     (call-with-account-actor
      nil "api/asteroid/users"
@@ -20,7 +21,7 @@
                (is eql id target)
                (when lookup-error (error "Synthetic account storage failure."))
                account))
-            (dm:field (lambda (user key) (cdr (assoc key user :test #'equal))))
+            (dm:field-table (lambda (user) (declare (ignore user)) fields))
             (dm:id (lambda (user) (cdr (assoc "_id" user :test #'equal)))))
          (funcall thunk)))
      :session session :method method :token token)))
