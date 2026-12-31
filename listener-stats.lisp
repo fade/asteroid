@@ -16,6 +16,15 @@
 (defvar *stats-polling-active* nil
   "Flag to control polling loop")
 
+(defvar *stats-polling-wakeup* (bt:make-condition-variable)
+  "Wake the poller when shutdown is requested.")
+
+(defvar *stats-polling-lock* (bt:make-lock "stats state")
+  "Protect the poller stop flag and interval wait.")
+
+(defvar *stats-polling-lifecycle-lock* (bt:make-recursive-lock "stats lifecycle")
+  "Serialise poller start and stop operations.")
+
 (defvar *icecast-stats-url* "http://localhost:8000/admin/stats"
   "Icecast admin stats endpoint (XML)")
 
@@ -514,32 +523,53 @@
   (collect-geo-stats-from-web-listeners))
 
 (defun stats-polling-loop ()
-  "Main polling loop - runs in background thread"
+  "Poll until stopped, with an interruptible interval wait."
   (log:info "Listener statistics polling started (interval: ~as)" *stats-polling-interval*)
-  (loop while *stats-polling-active*
+  (loop while (bt:with-lock-held (*stats-polling-lock*) *stats-polling-active*)
         do (handler-case
                (poll-and-store-stats)
              (error (e)
                (log:error "Polling error: ~a" e)))
-           (sleep *stats-polling-interval*))
+           (bt:with-lock-held (*stats-polling-lock*)
+             (when *stats-polling-active*
+               (bt:condition-wait *stats-polling-wakeup* *stats-polling-lock*
+                                  :timeout *stats-polling-interval*))))
   (log:info "Listener statistics polling stopped"))
 
 (defun start-stats-polling ()
-  "Start the background statistics polling thread"
-  (when *stats-polling-thread*
-    (stop-stats-polling))
-  (setf *stats-polling-active* t)
-  (setf *stats-polling-thread*
-        (bt:make-thread #'stats-polling-loop :name "stats-poller"))
-  (log:info "Stats polling thread started"))
+  "Start one poller. Signal an error if the previous poller is still stopping."
+  (bt:with-recursive-lock-held (*stats-polling-lifecycle-lock*)
+    (unless (stop-stats-polling)
+      (error "The previous statistics poller is still stopping"))
+    (bt:with-lock-held (*stats-polling-lock*)
+      (setf *stats-polling-active* t)
+      (setf *stats-polling-thread*
+            (bt:make-thread #'stats-polling-loop :name "stats-poller")))
+    (log:info "Stats polling thread started")
+    t))
 
 (defun stop-stats-polling ()
-  "Stop the background statistics polling thread"
-  (setf *stats-polling-active* nil)
-  (when (and *stats-polling-thread* (bt:thread-alive-p *stats-polling-thread*))
-    (bt:join-thread *stats-polling-thread* 5))
-  (setf *stats-polling-thread* nil)
-  (log:info "Stats polling thread stopped"))
+  "Request shutdown and wait at most five seconds. Return NIL if still running.
+Retain a live thread's handle so a restart cannot overlap it."
+  (bt:with-recursive-lock-held (*stats-polling-lifecycle-lock*)
+    (bt:with-lock-held (*stats-polling-lock*)
+      (setf *stats-polling-active* nil)
+      (bt:condition-notify *stats-polling-wakeup*))
+    (let ((thread *stats-polling-thread*)
+          (deadline (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
+      (when (and thread (not (eq thread (bt:current-thread))))
+        (loop while (and (bt:thread-alive-p thread)
+                         (< (get-internal-real-time) deadline))
+              do (sleep 0.01)))
+      (if (and thread (bt:thread-alive-p thread))
+          (progn
+            (log:warn "Stats polling thread is still stopping")
+            nil)
+          (progn
+            (when thread (bt:join-thread thread))
+            (setf *stats-polling-thread* nil)
+            (log:info "Stats polling thread stopped")
+            t)))))
 
 ;;; Initialization
 

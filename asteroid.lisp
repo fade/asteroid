@@ -148,8 +148,8 @@
                                  (not (char= (char line 0) #\#)))
                             (return))))
                 metadata))
-          (error (e)
-            (format t "Error reading playlist metadata: ~a~%" e)
+          (error ()
+            (emit-operational-event :warn :station :station.failure :reason :metadata)
             (list :playlist-name nil :phase nil :description nil :curator nil :duration nil)))
         (list :playlist-name nil :phase nil :description nil :curator nil :duration nil))))
 
@@ -469,8 +469,8 @@
               ;; Skip current track to trigger crossfade to new playlist
               (handler-case
                   (liquidsoap-command "stream-queue_m3u.skip")
-                (error (e) 
-                  (format *error-output* "Warning: Could not skip track: ~a~%" e)))
+                (error ()
+                  (emit-operational-event :warn :station :station.failure :reason :skip)))
               (api-output `(("status" . "success")
                             ("message" . ,(format nil "Loaded playlist: ~a" name))
                             ("count" . ,count)
@@ -882,7 +882,7 @@
      :title "ASTEROID RADIO"
      :station-name "ASTEROID RADIO"
      :status-message "🟢 LIVE - Broadcasting asteroid music for hackers"
-     :listeners "0"
+     :stats now-playing-stats
      :connection-error (not now-playing-stats)
      :stream-quality "128kbps MP3"
      :stream-base-url *stream-base-url*
@@ -913,7 +913,7 @@
    :title "ASTEROID RADIO"
    :station-name "ASTEROID RADIO"
    :status-message "🟢 LIVE - Broadcasting asteroid music for hackers"
-   :listeners "0"
+   :stats (icecast-now-playing *stream-base-url*)
    :stream-quality "128kbps MP3"
    :stream-base-url *stream-base-url*
    :curated-channel-name (get-curated-channel-name)
@@ -937,6 +937,7 @@
 
 ;; Configure static file serving for other files
 ;; BUT exclude ParenScript-compiled JS files
+
 (define-page static #@"/static/(.*)" (:uri-groups (path))
   (cond
     ;; Serve ParenScript-compiled auth-ui.js
@@ -946,7 +947,7 @@
          (let ((js (generate-auth-ui-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating auth-ui.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled front-page.js
@@ -956,7 +957,7 @@
          (let ((js (generate-front-page-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating front-page.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled profile.js
@@ -966,7 +967,7 @@
          (let ((js (generate-profile-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating profile.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled users.js
@@ -976,7 +977,7 @@
          (let ((js (generate-users-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating users.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled admin.js
@@ -986,7 +987,7 @@
          (let ((js (generate-admin-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating admin.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled player.js
@@ -996,7 +997,7 @@
          (let ((js (generate-player-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating player.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled recently-played.js
@@ -1006,7 +1007,7 @@
          (let ((js (generate-recently-played-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating recently-played.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled stream-player.js
@@ -1016,7 +1017,7 @@
          (let ((js (generate-stream-player-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating stream-player.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve ParenScript-compiled frameset-utils.js
@@ -1026,7 +1027,7 @@
          (let ((js (generate-frameset-utils-js)))
            (if js js "// Error: No JavaScript generated"))
        (error (e)
-         (format t "ERROR generating frameset-utils.js: ~a~%" e)
+         (emit-operational-event :warn :station :station.failure :reason :asset)
          (format nil "// Error generating JavaScript: ~a~%" e))))
     
     ;; Serve regular static file
@@ -1479,94 +1480,75 @@
      nil (or unset)       - never invoke debugger (production default)
      if-swank-connected   - invoke only when Swank/Slynk is connected
      t                    - always invoke debugger"
-  (format t "Starting Asteroid Radio RADIANCE server on port ~a~%"  port)
+  (declare (ignore port))
+  (call-with-operational-events
+   (lambda ()
+     ;; Resolve and check the station root before anything can serve a request.
+     ;; A deployment that cannot find its own files should die here rather than
+     ;; answer 500s.
+     (let ((root (asteroid-root)))
+       (unless (probe-file (merge-pathnames "template/" root))
+         (error "Asteroid root ~a has no template/ subdirectory. Set ASTEROID_ROOT ~
+                 to the station directory, or run the binary from it."
+                root))
+       nil)
 
-  ;; Resolve and check the station root before anything can serve a request.
-  ;; A deployment that cannot find its own files should die here rather than
-  ;; answer 500s.
-  (let ((root (asteroid-root)))
-    (unless (probe-file (merge-pathnames "template/" root))
-      (error "Asteroid root ~a has no template/ subdirectory. Set ASTEROID_ROOT ~
-              to the station directory, or run the binary from it."
-             root))
-    (l:info :asteroid "Asteroid root resolved to ~a" root))
+     (compile-styles)  ; Generate CSS file using LASS
 
-  (compile-styles)  ; Generate CSS file using LASS
+     ;; Set debugger policy from environment to prevent stray conditions from
+     ;; accumulating debugger sessions (e.g. vulnerability scanners hitting bogus paths)
+     (let ((debug-env (uiop:getenv "ASTEROID_DEBUG")))
+       (setf radiance:*debugger*
+             (cond
+               ((or (null debug-env)
+                    (string-equal debug-env "nil")
+                    (string-equal debug-env ""))
+                nil)
+               ((string-equal debug-env "t")
+                t)
+               ((string-equal debug-env "if-swank-connected")
+                :if-swank-connected)
+               (t nil)))
+       nil)
 
-  ;; Set debugger policy from environment to prevent stray conditions from
-  ;; accumulating debugger sessions (e.g. vulnerability scanners hitting bogus paths)
-  (let ((debug-env (uiop:getenv "ASTEROID_DEBUG")))
-    (setf radiance:*debugger*
-          (cond
-            ((or (null debug-env)
-                 (string-equal debug-env "nil")
-                 (string-equal debug-env ""))
-             nil)
-            ((string-equal debug-env "t")
-             t)
-            ((string-equal debug-env "if-swank-connected")
-             :if-swank-connected)
-            (t nil)))
-    (format t "Debugger policy: ~a~%" radiance:*debugger*))
+     (radiance:startup)
 
-  (radiance:startup)
-  
-  ;; Start listener statistics polling
-  (handler-case
-      (progn
-        (format t "Starting listener statistics polling...~%")
-        (start-stats-polling))
-    (error (e)
-      (format t "Warning: Could not start stats polling: ~a~%" e))))
+     ;; Start listener statistics polling
+     (multiple-value-prog1
+         (handler-case
+             (progn
+               (start-stats-polling))
+           (error ()
+             (emit-operational-event :warn :station :station.failure :reason :stats-start)))
+       (emit-operational-event :debug :station :station.state :reason :started)))))
 
 (defun stop-server ()
   "Stop the Asteroid Radio RADIANCE server"
-  (format t "Stopping Asteroid Radio server...~%")
   ;; Stop listener statistics polling
   (handler-case
       (stop-stats-polling)
-    (error (e)
-      (format t "Warning: Error stopping stats polling: ~a~%" e)))
+    (error ()
+      (emit-operational-event :warn :station :station.failure :reason :stats-stop)))
   (radiance:shutdown)
-  (format t "Server stopped.~%"))
+  nil)
 
 (defun run-server (&key (port *server-port*))
   "Start the server and keep it running (blocking)"
   (start-server :port port)
-  (format t "Server running. Press Ctrl+C to stop.~%")
   ;; Keep the server running
   (handler-case
       (loop (sleep 1))
     (sb-sys:interactive-interrupt ()
-      (format t "~%Received interrupt, stopping server...~%")
       (stop-server))))
 
 (defun ensure-radiance-environment ()
-  "Ensure RADIANCE environment is properly configured for persistence"
-  (if (radiance:environment)
-      (format t "~2&Startup default environment: ~A~2%" (radiance:environment))
-      (progn
-        (setf (radiance:environment) "asteroid")
-        (format t "~2&Set environment to: ~A~2%" (radiance:environment))))
-
-  (log:info "~2&~15A - ~A~%~15A - ~A~%~15A - ~A~%~15A - ~A~%~15A - ~A~2%"
-            ":configuration"
-            (radiance:environment-directory (radiance-core:environment) :configuration)
-            ":cache"
-            (radiance:environment-directory (radiance-core:environment) :cache)
-            ":data"
-            (radiance:environment-directory (radiance-core:environment) :data)
-            ":template"
-            (radiance:environment-directory (radiance-core:environment) :template)
-            ":static"
-            (radiance:environment-directory (radiance-core:environment) :static))
-  
+  "Select the station environment if absent, then connect its configured database."
+  (unless (radiance:environment) (setf (radiance:environment) "asteroid"))
   (db:connect :main))
 
 (defun start-slynk-server-in-new-thread (&optional (port 4009))
   "Starts a Slynk server in a new thread on the specified port."
   (bt:make-thread (lambda ()
-                    (format t "~&Starting Slynk server on port ~a in a new thread.~%" port)
                     (slynk:create-server :port port :dont-close t))
                   :name (format nil "Slynk Server Thread on Port ~a" port)))
 
@@ -1594,68 +1576,38 @@
                        (subseq station-url host-start)))))))
 
 (defun check-stream-url-scheme ()
-  "Compare schemes of STATION_URL and ASTEROID_STREAM_URL at startup.
-   A mismatch — typically STATION_URL=https://... with ASTEROID_STREAM_URL=http://... —
-   means the page is served over HTTPS but embeds an HTTP audio source, which
-   browsers silently block as mixed content. The player widget appears to do
-   nothing on click and there is no in-page indicator of the failure. Loud
-   warning at startup so the misconfiguration is visible before user reports."
-  (let* ((station-url (uiop:getenvp "STATION_URL"))
-         (stream-url (uiop:getenvp "ASTEROID_STREAM_URL"))
-         (station-scheme (url-scheme station-url))
-         (stream-scheme (url-scheme stream-url)))
-    (cond
-      ((or (null station-url) (null stream-url))
-       ;; One or both unset — dev workflow, nothing to check against.
-       nil)
-      ((or (null station-scheme) (null stream-scheme))
-       (format t "~&WARNING: malformed URL in env (STATION_URL=~A, ASTEROID_STREAM_URL=~A)~%"
-               station-url stream-url))
-      ((string= station-scheme stream-scheme)
-       (format t "~&Stream/station URL schemes match (~A).~%" station-scheme))
-      (t
-       (format t "~&================================================================~%")
-       (format t "WARNING: scheme mismatch between STATION_URL and ASTEROID_STREAM_URL.~%")
-       (format t "  STATION_URL          = ~A  (~A)~%" station-url station-scheme)
-       (format t "  ASTEROID_STREAM_URL  = ~A  (~A)~%" stream-url stream-scheme)
-       (format t "  An HTTPS page cannot load HTTP audio (mixed-content block).~%")
-       (format t "  The player widget will silently fail until both URLs share the same scheme.~%")
-       (format t "================================================================~%")))))
+  "Report a safe scheme outcome without rendering either configured URL."
+  (let* ((station (uiop:getenvp "STATION_URL")) (stream (uiop:getenvp "ASTEROID_STREAM_URL"))
+         (station-scheme (url-scheme station)) (stream-scheme (url-scheme stream)))
+    (when (and station stream)
+      (cond ((or (not (member station-scheme '("http" "https") :test #'equal))
+                 (not (member stream-scheme '("http" "https") :test #'equal)))
+             (emit-operational-event :warn :stream :stream.scheme :reason :malformed))
+            ((equal station-scheme stream-scheme)
+             (emit-operational-event :debug :stream :stream.scheme :reason :match))
+            (t (emit-operational-event :warn :stream :stream.scheme :reason :mismatch))))))
 
 (defun -main (&optional args (debug t))
-  (declare (ignorable args))
-  ;; Stream URL precedence: explicit env > derived from STATION_URL > defparameter default.
-  ;; Deriving from STATION_URL is guaranteed scheme-consistent, which avoids the most
-  ;; common misconfiguration (https station with http stream URL → silent mixed-content block).
-  (cond
-    ((uiop:getenvp "ASTEROID_STREAM_URL")
-     (setf *stream-base-url* (uiop:getenv "ASTEROID_STREAM_URL")))
-    ((uiop:getenvp "STATION_URL")
-     (let ((derived (derive-stream-url-from-station (uiop:getenv "STATION_URL"))))
-       (cond
-         (derived
-          (setf *stream-base-url* derived)
-          (format t "~&ASTEROID_STREAM_URL unset; derived ~A from STATION_URL.~%" derived))
-         (t
-          (format t "~&WARNING: STATION_URL malformed (~A); using dev default ~A.~%"
-                  (uiop:getenv "STATION_URL") *stream-base-url*))))))
-  (format t "~&args of asteroid: ~A~%" args)
-  (format t "~%🎵 ASTEROID RADIO - Music for Hackers 🎵~%")
-  (format t "Using stream server at ~a~%" *stream-base-url*)
-  (check-stream-url-scheme)
-
-  (when debug
-    (start-slynk-server-in-new-thread 4009))  
-
-  (format t "Starting RADIANCE web server...~%")
-  
-  ;; Ensure proper environment setup before starting
-  (ensure-radiance-environment)
-  
-  ;; Initialize user management before server starts
-  (initialize-user-system)
-  
-  ;; TODO: Add auto-scan on startup once database timing issues are resolved
-  ;; For now, use the "Scan Library" button in the admin interface
-  
-  (run-server))
+  "Start the foreground station without logging ARGS or configured URLs."
+  (declare (ignore args))
+  (call-with-operational-events
+   (lambda ()
+     (emit-operational-event :info :station :station.starting :reason :startup)
+     (handler-case
+         (progn
+           (cond ((uiop:getenvp "ASTEROID_STREAM_URL")
+                  (setf *stream-base-url* (uiop:getenv "ASTEROID_STREAM_URL")))
+                 ((uiop:getenvp "STATION_URL")
+                  (let ((derived (derive-stream-url-from-station (uiop:getenv "STATION_URL"))))
+                    (if derived
+                        (progn (setf *stream-base-url* derived)
+                               (emit-operational-event :debug :stream :stream.scheme :reason :derived))
+                        (emit-operational-event :warn :stream :stream.scheme :reason :default)))))
+           (check-stream-url-scheme)
+           (when debug (start-slynk-server-in-new-thread 4009))
+           (ensure-radiance-environment)
+           (initialize-user-system)
+           (run-server))
+       (error ()
+         (emit-operational-event :fatal :station :station.failure :reason :startup-failed)
+         (uiop:quit 1))))))

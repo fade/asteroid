@@ -20,7 +20,7 @@
         (when (and deleted (> deleted 0))
           (l:info :rate-limiter "Cleaned up ~a corrupted rate limit entries" deleted)))
     (error (e)
-      (l:warn :rate-limiter "Failed to cleanup rate limits: ~a" e))))
+      (report-background-condition-failure :limiter :database e))))
 
 ;;; --- Fixed-window rate limiter ---
 ;;;

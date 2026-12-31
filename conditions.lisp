@@ -137,13 +137,13 @@
                    :message (error-message e)
                    :status 400))
      (database-error (e)
-       (format t "Database error: ~a~%" e)
+       (report-condition-failure :database e)
        (api-output `(("status" . "error")
                      ("message" . "Database operation failed"))
                    :message  "Database operation failed"
                    :status 500))
      (asteroid-stream-error (e)
-       (format t "Stream error: ~a~%" e)
+       (report-condition-failure :stream e)
        (api-output `(("status" . "error")
                      ("message" . "Stream operation failed"))
                    :message "Stream operation failed"
@@ -153,19 +153,19 @@
      ;; would swallow this one. The station is up and the service it controls
      ;; is not, which is what 503 says.
      (stream-connectivity-error (e)
-       (format t "Stream connectivity error: ~a~%" e)
+       (report-condition-failure :connectivity e)
        (api-output `(("status" . "error")
                      ("message" . ,(error-message e)))
                    :message (error-message e)
                    :status 503))
      (asteroid-error (e)
-       (format t "Asteroid error: ~a~%" e)
+       (report-condition-failure :application e)
        (api-output `(("status" . "error")
                      ("message" . ,(error-message e)))
                    :message (error-message e)
                    :status 500))
      (error (e)
-       (format t "Unexpected error: ~a~%" e)
+       (report-condition-failure :unexpected e)
        (api-output `(("status" . "error")
                      ("message" . "An unexpected error occurred"))
                    :status 500

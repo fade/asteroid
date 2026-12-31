@@ -37,28 +37,15 @@
         nil))))
 
 (defun icecast-stats-xml (icecast-base-url)
-  "Fetch the Icecast admin statistics document and return it as a string.
-
-   Returns NIL when the conversation with Icecast fails at the network level: a
-   host that refuses the connection or cannot be reached, a name that will not
-   resolve, a connection accepted and then never answered, a connection dropped
-   part way through the body.  An Icecast that is down is an expected operating
-   condition, and a caller should degrade rather than fail.
-
-   The connection timeout is deliberate, and is what covers the accepted but
-   never answered case.  Waiting on a silent Icecast would hang the caller, and a
-   front page has no error handling in front of it: hanging there is worse than
-   either failing or degrading.
-
-   The handler covers the request and the decoding of its response, and no more.
-   A programming error in a caller is not a connectivity failure and must not be
-   silenced here."
+  "Fetch a successful Icecast admin statistics response, or return NIL."
   (handler-case
-      (let ((response (drakma:http-request (format nil "~a/admin/stats.xml" icecast-base-url)
-                                           :want-stream nil
-                                           :connection-timeout 5
-                                           :basic-authorization '("admin" "asteroid_admin_2024"))))
-        (when response
+      (multiple-value-bind (response status)
+          (drakma:http-request
+           (format nil "~a/admin/stats.xml" (string-right-trim "/" icecast-base-url))
+           :want-stream nil
+           :connection-timeout 5
+           :basic-authorization '("admin" "asteroid_admin_2024"))
+        (when (and response (eql status 200))
           (if (stringp response)
               response
               (babel:octets-to-string response :encoding :utf-8))))
@@ -66,41 +53,50 @@
       (log:debug "Icecast at ~a is unreachable: ~a" icecast-base-url e)
       nil)))
 
+(defun icecast-stats-root (xml)
+  "Parse an Icecast statistics document, or return NIL for an invalid envelope."
+  (when (and xml (search "</icestats>" xml))
+    (handler-case
+        (let* ((plump:*tag-dispatchers* plump:*xml-tags*)
+               (document (plump:parse xml))
+               (roots (plump:child-elements document)))
+          (when (and (= 1 (length roots))
+                     (string= "icestats" (plump:tag-name (aref roots 0))))
+            (aref roots 0)))
+      (error () nil))))
+
+(defun icecast-station-listeners (root)
+  "Read current station-wide connections. Return NIL when the count is unknown."
+  (let ((counts (remove-if-not
+                 (lambda (node) (string= "listeners" (plump:tag-name node)))
+                 (plump:child-elements root))))
+    (when (= 1 (length counts))
+      (let ((text (string-trim '(#\Space #\Tab #\Return #\Newline)
+                               (plump:text (aref counts 0)))))
+        (when (and (plusp (length text))
+                   (every (lambda (char) (find char "0123456789")) text))
+          (parse-integer text))))))
+
+(defun icecast-mount-title (root mount)
+  "Read only MOUNT's title, or return Unknown."
+  (let* ((source (find-if
+                  (lambda (node)
+                    (and (string= "source" (plump:tag-name node))
+                         (equal (format nil "/~a" mount) (plump:attribute node "mount"))))
+                  (plump:child-elements root)))
+         (title (when source
+                  (find-if (lambda (node) (string= "title" (plump:tag-name node)))
+                           (plump:child-elements source)))))
+    (if title (plump:text title) "Unknown")))
+
 (defun icecast-now-playing (icecast-base-url &optional (mount "asteroid.mp3"))
-  "Fetch now-playing information from Icecast server.
-
-  ICECAST-BASE-URL - Base URL of the Icecast server (e.g. http://localhost:8000)
-  MOUNT - Mount point to fetch metadata from (default: asteroid.mp3)
-
-  Returns a plist with :listenurl, :title, and :listeners, or NIL when Icecast
-  cannot be reached.  Callers treat that NIL as the stream being offline; a
-  front page reaching an Icecast that is down degrades instead of erroring."
-  (let ((xml-string (icecast-stats-xml icecast-base-url)))
-    (when xml-string
-      ;; Extract total listener count from root <listeners> tag (sums all mount points)
-      ;; Extract title from specified mount point
-      (let* ((total-listeners (multiple-value-bind (match groups)
-                                  (cl-ppcre:scan-to-strings "<listeners>(\\d+)</listeners>" xml-string)
-                                (if (and match groups)
-                                    (parse-integer (aref groups 0) :junk-allowed t)
-                                    0)))
-             ;; Escape dots in mount name for regex
-             (mount-pattern (format nil "<source mount=\"/~a\">"
-                                    (cl-ppcre:regex-replace-all "\\." mount "\\\\.")))
-             (mount-start (cl-ppcre:scan mount-pattern xml-string))
-             (title (if mount-start
-                        (let* ((source-section (subseq xml-string mount-start
-                                                       (or (cl-ppcre:scan "</source>" xml-string :start mount-start)
-                                                           (length xml-string)))))
-                          (multiple-value-bind (match groups)
-                              (cl-ppcre:scan-to-strings "<title>(.*?)</title>" source-section)
-                            (if (and match groups)
-                                (plump:decode-entities (aref groups 0))
-                                "Unknown")))
-                        "Unknown")))
-
-        ;; Track recently played if title changed
-        ;; Use appropriate last-known-track and list based on stream type
+  "Return mount metadata and station-wide connections as an alist.
+A NIL listener count means unavailable, not zero. Return NIL for offline or
+invalid statistics responses."
+  (let ((root (icecast-stats-root (icecast-stats-xml icecast-base-url))))
+    (when root
+      (let ((total-listeners (icecast-station-listeners root))
+            (title (icecast-mount-title root mount)))
         (let* ((is-shuffle (string= mount "asteroid-shuffle.mp3"))
                (last-known (if is-shuffle *last-known-track-shuffle* *last-known-track-curated*))
                (stream-type (if is-shuffle :shuffle :curated)))
@@ -112,8 +108,7 @@
                 (setf *last-known-track-curated* title))
             (add-recently-played (list :title title
                                        :timestamp (get-universal-time))
-                                 stream-type)))
-
+                                stream-type)))
         `((:listenurl . ,(format nil "~a/~a" *stream-base-url* mount))
           (:title . ,title)
           (:listeners . ,total-listeners)
@@ -125,6 +120,7 @@
    Optional MOUNT parameter specifies which stream to get metadata from.
    Always polls both streams to keep recently played lists updated."
   (with-error-handling
+    (setf (header "Cache-Control") "no-store")
     (let* ((mount-name (or mount "asteroid.mp3"))
            ;; Always poll both streams to keep recently played lists updated
            (dummy-curated (when (not (string= mount-name "asteroid.mp3"))
