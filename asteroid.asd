@@ -51,6 +51,7 @@
                (:file "signup-admission")
                (:file "limiter")
                (:file "database")
+               (:file "icecast-http")
                (:file "template-utils")
                (:file "parenscript-utils")
                (:module :parenscript

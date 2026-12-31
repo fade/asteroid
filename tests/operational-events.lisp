@@ -163,7 +163,7 @@
     (is equal original (uiop:getenv "ASTEROID_LOG_LEVEL"))))
 
 (defun private-condition-response (kind message)
-  "Return the unchanged HTTP response from the real shared condition handler."
+  "Return data and options passed to stubbed API-OUTPUT by the shared handler."
   (let ((response nil))
     (with-stubbed-functions
         ((radiance:api-output (lambda (data &rest options)

@@ -1,0 +1,2 @@
+tests/fixtures/icecast-2.4.4/*.xml -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tests/fixtures/icecast-2.4.4/*.html -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

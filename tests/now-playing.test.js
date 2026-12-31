@@ -4,16 +4,19 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const vm = require('node:vm');
 const { test } = require('node:test');
 
 // Use emitted application output, never handwritten replacement JavaScript.
-// HTML captures come from the partial API with explicitly synthetic Icecast input.
+// HTML captures come from the partial API with recorded Icecast 2.4.4 responses.
 // After loading asteroid-tests, generate assets with
-// (asteroid-tests::write-now-playing-test-assets #P"/tmp/opencode/now-playing/").
-// Set ASTEROID_FRONT_PAGE_JS to front-page.js and ASTEROID_PARTIAL_DIR to that directory.
-const script = fs.readFileSync(process.env.ASTEROID_FRONT_PAGE_JS, 'utf8');
-const fixtures = process.env.ASTEROID_PARTIAL_DIR;
+// (asteroid-tests::write-now-playing-test-assets).
+// The default directory is asteroid-now-playing under the configured temporary directory.
+// ASTEROID_PARTIAL_DIR and ASTEROID_FRONT_PAGE_JS can override the generated paths.
+const fixtures = process.env.ASTEROID_PARTIAL_DIR || path.join(os.tmpdir(), 'asteroid-now-playing');
+const script = fs.readFileSync(process.env.ASTEROID_FRONT_PAGE_JS ||
+  path.join(fixtures, 'front-page.js'), 'utf8');
 const html = name => fs.readFileSync(path.join(fixtures, `${name}.html`), 'utf8');
 
 function deferred() {
@@ -40,7 +43,7 @@ class Pane {
 
 function harness() {
   const pane = new Pane();
-  pane.innerHTML = html('ten');
+  pane.innerHTML = html('multi-mount');
   const requests = [];
   const timers = new Map();
   const intervals = [];
@@ -109,14 +112,14 @@ function response(body, { ok = true, type = 'text/html' } = {}) {
 
 test('routine refresh retains the valid count, bypasses cache, and releases its state', async () => {
   const h = harness();
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   const pending = h.start();
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.requests[0].options.cache, 'no-store');
   assert.match(h.requests[0].url, /mount=asteroid.aac$/);
-  h.requests[0].resolve(response(html('ten')));
+  h.requests[0].resolve(response(html('multi-mount')));
   await pending;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.timers.size, 0);
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
 });
@@ -132,7 +135,7 @@ test('a five-second tick coalesces while a healthy six-second response is pendin
   assert.equal(h.context.NOWPLAYINGREQUEST, request);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].options.signal.aborted, false);
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   h.advance(1000);
   h.requests[0].resolve(response(html('zero')));
   await pending;
@@ -145,8 +148,9 @@ test('zero, HTTP failure, and recovery remain distinct', async () => {
   const h = harness();
   for (const [body, ok, expected] of [
     [html('zero'), true, '0'],
-    [html('ten'), false, 'Unavailable'],
-    [html('ten'), true, '10'],
+    [html('mounted-zero'), true, '0'],
+    [html('multi-mount'), false, 'Unavailable'],
+    [html('multi-mount'), true, '3'],
     [html('unavailable'), true, 'Unavailable'],
   ]) {
     const previous = h.count();
@@ -191,11 +195,11 @@ test('an older response body cannot overwrite a newer result', async () => {
   h.controls['stream-channel'].value = 'shuffle';
   const latest = h.start();
   assert.equal(h.requests[0].options.signal.aborted, true);
-  h.requests[1].resolve(response(html('ten')));
+  h.requests[1].resolve(response(html('multi-mount')));
   await latest;
   oldBody.resolve(html('zero'));
   await old;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
   assert.equal(h.timers.size, 0);
 });
@@ -205,11 +209,11 @@ test('an older failure cannot erase a newer result', async () => {
   const old = h.start();
   h.controls['stream-channel'].value = 'shuffle';
   const latest = h.start();
-  h.requests[1].resolve(response(html('ten')));
+  h.requests[1].resolve(response(html('multi-mount')));
   await latest;
   h.requests[0].reject(new Error('Synthetic late failure'));
   await old;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
 });
 
@@ -219,13 +223,13 @@ test('a changed channel rejects metadata for the previous mount', async () => {
   h.controls['stream-channel'].value = 'shuffle';
   h.requests[0].resolve(response(html('zero')));
   await pending;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
   const latest = h.start();
   assert.match(h.requests[1].url, /mount=asteroid-shuffle.mp3$/);
-  h.requests[1].resolve(response(html('ten')));
+  h.requests[1].resolve(response(html('multi-mount')));
   await latest;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
 });
 
@@ -238,7 +242,7 @@ test('timeout rejects late success and permits recovery', async () => {
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
   assert.equal(h.count(), 'Unavailable');
   assert.equal(h.requests[0].options.signal.aborted, true);
-  h.requests[0].resolve(response(html('ten')));
+  h.requests[0].resolve(response(html('multi-mount')));
   await pending;
   assert.equal(h.count(), 'Unavailable');
   const next = h.start();
@@ -262,9 +266,9 @@ test('timeout releases state before a delayed abort rejection and allows recover
   await old;
   assert.equal(h.context.NOWPLAYINGREQUEST, current);
   assert.equal(h.timers.size, 1);
-  h.requests[1].resolve(response(html('ten')));
+  h.requests[1].resolve(response(html('multi-mount')));
   await recovery;
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
   assert.equal(h.timers.size, 0);
 });
@@ -278,7 +282,7 @@ test('a tick after the deadline can recover even before the timeout callback run
   assert.equal(h.requests[0].options.signal.aborted, true);
   assert.equal(h.count(), 'Unavailable');
   const current = h.context.NOWPLAYINGREQUEST;
-  h.requests[0].resolve(response(html('ten')));
+  h.requests[0].resolve(response(html('multi-mount')));
   await old;
   assert.equal(h.context.NOWPLAYINGREQUEST, current);
   assert.equal(h.timers.size, 1);
@@ -293,7 +297,7 @@ test('a response after its deadline is unavailable even when the timer is delaye
   const h = harness();
   const pending = h.start();
   h.advance(8000, false);
-  h.requests[0].resolve(response(html('ten')));
+  h.requests[0].resolve(response(html('multi-mount')));
   await pending;
   assert.equal(h.count(), 'Unavailable');
   assert.equal(h.context.NOWPLAYINGREQUEST, null);
@@ -321,7 +325,7 @@ test('the emitted page wires initial load and five-second polling to this refres
   assert.ok(h.intervals.some(({ fn, delay }) => fn === h.context.updateNowPlaying && delay === 5000));
   h.events.get('DOMContentLoaded')();
   assert.equal(h.requests.length, 1);
-  assert.equal(h.count(), '10');
+  assert.equal(h.count(), '3');
   h.requests[0].resolve(response(html('zero')));
   for (let i = 0; i < 8; i++) await Promise.resolve();
   assert.equal(h.count(), '0');

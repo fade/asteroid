@@ -1392,14 +1392,9 @@
 (define-api-with-limit asteroid/icecast-status () ()
   "Get live status from Icecast server"
   (with-error-handling
-    (let* ((icecast-url (format nil "~a/admin/stats.xml" *stream-base-url*))
-           (response (drakma:http-request icecast-url
-                                          :want-stream nil
-                                          :basic-authorization '("admin" "asteroid_admin_2024"))))
+    (let ((response (icecast-stats-xml *stream-base-url*)))
       (if response
-          (let ((xml-string (if (stringp response)
-                                response
-                                (babel:octets-to-string response :encoding :utf-8))))
+          (let ((xml-string response))
             ;; Simple XML parsing to extract source information
             ;; Look for <source mount="/asteroid.mp3"> sections and extract title, listeners, etc.
             (multiple-value-bind (match-start match-end)

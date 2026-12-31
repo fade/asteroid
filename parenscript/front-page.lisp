@@ -248,20 +248,16 @@
            (throw (ps:new (-error "Invalid stream status")))))
        (let ((now-playing-el (ps:chain document (get-element-by-id "now-playing"))))
          (when now-playing-el
-           ;; Get current title before updating
+           ;; Compare titles across markup replacement before recording a listen.
            (let ((old-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
              (setf (ps:@ now-playing-el inner-h-t-m-l) data)
-             ;; Get new title after updating
              (let ((new-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
                (when new-title-el
                  (let ((new-title (ps:@ new-title-el text-content)))
-                   ;; Record if title changed
                    (when (or (not old-title-el)
                              (not (= (ps:@ old-title-el text-content) new-title)))
                      (record-track-listen-main new-title))
-                   ;; Check if this track is in user's favorites
                    (check-favorite-status)
-                   ;; Update favorite count display
                    (update-favorite-information)
                    (update-media-session new-title))))))))
 

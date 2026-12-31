@@ -25,15 +25,6 @@
 (defvar *stats-polling-lifecycle-lock* (bt:make-recursive-lock "stats lifecycle")
   "Serialise poller start and stop operations.")
 
-(defvar *icecast-stats-url* "http://localhost:8000/admin/stats"
-  "Icecast admin stats endpoint (XML)")
-
-(defvar *icecast-admin-user* "admin"
-  "Icecast admin username")
-
-(defvar *icecast-admin-pass* "asteroid_admin_2024"
-  "Icecast admin password")
-
 (defvar *geoip-api-url* "http://ip-api.com/json/~a?fields=status,countryCode,city,regionName"
   "GeoIP lookup API (free tier: 45 req/min)")
 
@@ -180,20 +171,8 @@
     (nreverse sources)))
 
 (defun fetch-icecast-stats ()
-  "Fetch current statistics from Icecast admin XML endpoint"
-  (handler-case
-      (let ((response (drakma:http-request *icecast-stats-url* 
-                                           :want-stream nil
-                                           :connection-timeout 5
-                                           :basic-authorization (list *icecast-admin-user* 
-                                                                      *icecast-admin-pass*))))
-        ;; Response is XML, return as string for parsing
-        (if (stringp response)
-            response
-            (babel:octets-to-string response :encoding :utf-8)))
-    (error (e)
-      (log:warn "Failed to fetch Icecast stats: ~a" e)
-      nil)))
+  "Fetch current statistics through the shared administrative request policy."
+  (icecast-admin-request (icecast-admin-endpoint *stream-base-url* "stats.xml")))
 
 (defun parse-icecast-sources (xml-string)
   "Parse Icecast XML stats and extract source/mount information.
@@ -202,20 +181,10 @@
     (extract-xml-sources xml-string)))
 
 (defun fetch-icecast-listclients (mount)
-  "Fetch listener list for a specific mount from Icecast admin"
-  (handler-case
-      (let* ((url (format nil "http://localhost:8000/admin/listclients?mount=~a" mount))
-             (response (drakma:http-request url
-                                            :want-stream nil
-                                            :connection-timeout 5
-                                            :basic-authorization (list *icecast-admin-user* 
-                                                                       *icecast-admin-pass*))))
-        (if (stringp response)
-            response
-            (babel:octets-to-string response :encoding :utf-8)))
-    (error (e)
-      (log:debug "Failed to fetch listclients for ~a: ~a" mount e)
-      nil)))
+  "Fetch MOUNT's clients through the shared administrative request policy."
+  (icecast-admin-request
+   (icecast-admin-endpoint *stream-base-url* "listclients"
+                           (format nil "mount=~a" (drakma:url-encode mount :utf-8)))))
 
 (defun extract-listener-ips (xml-string)
   "Extract listener IPs from Icecast listclients XML"

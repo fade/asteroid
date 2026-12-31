@@ -18,6 +18,7 @@ framework dependency doesn't bloat the production binary."
                (:file "scheduler")
                (:file "stats-media-persistence")
                (:file "now-playing")
+               (:file "icecast-http")
                (:file "operational-events")
                (:file "authorization")
                (:file "registration")

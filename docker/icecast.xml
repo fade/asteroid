@@ -16,8 +16,8 @@
     <authentication>
         <source-password>H1tn31EhsyLrfRmo</source-password>
         <relay-password>asteroid_relay_2024</relay-password>
-        <admin-user>admin</admin-user>
-        <admin-password>asteroid_admin_2024</admin-password>
+        <admin-user>__ICECAST_ADMIN_USER__</admin-user>
+        <admin-password>__ICECAST_ADMIN_PASSWORD__</admin-password>
     </authentication>
 
     <hostname>localhost</hostname>

@@ -37,21 +37,8 @@
         nil))))
 
 (defun icecast-stats-xml (icecast-base-url)
-  "Fetch a successful Icecast admin statistics response, or return NIL."
-  (handler-case
-      (multiple-value-bind (response status)
-          (drakma:http-request
-           (format nil "~a/admin/stats.xml" (string-right-trim "/" icecast-base-url))
-           :want-stream nil
-           :connection-timeout 5
-           :basic-authorization '("admin" "asteroid_admin_2024"))
-        (when (and response (eql status 200))
-          (if (stringp response)
-              response
-              (babel:octets-to-string response :encoding :utf-8))))
-    ((or usocket:socket-error usocket:ns-error drakma:drakma-error stream-error) (e)
-      (log:debug "Icecast at ~a is unreachable: ~a" icecast-base-url e)
-      nil)))
+  "Fetch successful Icecast statistics using the configured admin credentials."
+  (icecast-admin-request (icecast-admin-endpoint icecast-base-url "stats.xml")))
 
 (defun icecast-stats-root (xml)
   "Parse an Icecast statistics document, or return NIL for an invalid envelope."
