@@ -225,36 +225,98 @@
                    nil)))))
 
      ;; Update now playing info from API
-     (defun update-now-playing()
-       (let ((mount (get-current-mount)))
-         (ps:chain
-          (fetch (+ "/api/asteroid/partial/now-playing?mount=" mount))
-          (then (lambda (response)
-                  (let ((content-type (ps:chain response headers (get "content-type"))))
-                    (if (ps:chain content-type (includes "text/html"))
-                        (ps:chain response (text))
-                        (throw (ps:new (-error "Error connecting to stream")))))))
-          (then (lambda (data)
-                  (let ((now-playing-el (ps:chain document (get-element-by-id "now-playing"))))
-                    (when now-playing-el
-                      ;; Get current title before updating
-                      (let ((old-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
-                        (setf (ps:@ now-playing-el inner-h-t-m-l) data)
-                        ;; Get new title after updating
-                        (let ((new-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
-                          (when new-title-el
-                            (let ((new-title (ps:@ new-title-el text-content)))
-                              ;; Record if title changed
-                              (when (or (not old-title-el) 
-                                        (not (= (ps:@ old-title-el text-content) new-title)))
-                                (record-track-listen-main new-title))
-                              ;; Check if this track is in user's favorites
-                              (check-favorite-status)
-                              ;; Update favorite count display
-                              (update-favorite-information)
-                              (update-media-session new-title)))))))))
-          (catch (lambda (error)
-                   (ps:chain console (log "Could not fetch stream status:" error)))))))
+     (defvar *now-playing-request* nil)
+
+     (defun clear-listener-count ()
+       (let ((count (ps:chain document (get-element-by-id "current-listeners"))))
+         (when count (setf (ps:@ count text-content) "Unavailable"))))
+
+     (defun release-now-playing-request (request)
+       (clear-timeout (ps:@ request timer))
+       (when (eq request *now-playing-request*)
+         (setf *now-playing-request* nil)))
+
+     (defun fail-now-playing-request (request)
+       (when (eq request *now-playing-request*)
+         (clear-listener-count))
+       (release-now-playing-request request))
+
+     (defun render-now-playing (data)
+       (let ((fragment (ps:chain document (create-element "div"))))
+         (setf (ps:@ fragment inner-h-t-m-l) data)
+         (unless (ps:chain fragment (query-selector "#current-listeners"))
+           (throw (ps:new (-error "Invalid stream status")))))
+       (let ((now-playing-el (ps:chain document (get-element-by-id "now-playing"))))
+         (when now-playing-el
+           ;; Get current title before updating
+           (let ((old-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
+             (setf (ps:@ now-playing-el inner-h-t-m-l) data)
+             ;; Get new title after updating
+             (let ((new-title-el (ps:chain now-playing-el (query-selector "#current-track-title"))))
+               (when new-title-el
+                 (let ((new-title (ps:@ new-title-el text-content)))
+                   ;; Record if title changed
+                   (when (or (not old-title-el)
+                             (not (= (ps:@ old-title-el text-content) new-title)))
+                     (record-track-listen-main new-title))
+                   ;; Check if this track is in user's favorites
+                   (check-favorite-status)
+                   ;; Update favorite count display
+                   (update-favorite-information)
+                   (update-media-session new-title))))))))
+
+     (defun update-now-playing ()
+       (let* ((mount (get-current-mount))
+              (now (ps:chain -date (now)))
+              (active *now-playing-request*))
+         (when (and active (= mount (ps:@ active mount))
+                    (< now (ps:@ active deadline)))
+           (return-from update-now-playing (ps:@ active promise)))
+         (when active
+           (when (>= now (ps:@ active deadline))
+             (clear-listener-count))
+           (release-now-playing-request active)
+           (ps:chain active controller (abort)))
+         (let* ((controller (ps:new (-abort-controller)))
+                (request (ps:create :mount mount :deadline (+ now 8000)
+                                    :controller controller :timer nil :promise nil)))
+           (setf *now-playing-request* request)
+           (setf (ps:@ request timer)
+                 (set-timeout
+                  (lambda ()
+                    (when (eq request *now-playing-request*)
+                      (fail-now-playing-request request)
+                      (ps:chain controller (abort))))
+                  8000))
+           (ps:try
+            (setf (ps:@ request promise)
+                  (ps:chain
+                   (fetch (+ "/api/asteroid/partial/now-playing?mount=" (encode-u-r-i-component mount))
+                          (ps:create :cache "no-store" :signal (ps:@ controller signal)))
+                   (then (lambda (response)
+                           (let ((content-type (ps:chain response headers (get "content-type"))))
+                             (if (and (ps:@ response ok) content-type
+                                      (ps:chain content-type (includes "text/html")))
+                                 (ps:chain response (text))
+                                 (throw (ps:new (-error "Error connecting to stream")))))))
+                   (then (lambda (data)
+                           (when (eq request *now-playing-request*)
+                             (cond
+                               ((or (>= (ps:chain -date (now)) (ps:@ request deadline))
+                                    (ps:@ controller signal aborted))
+                                (fail-now-playing-request request))
+                               ((not (= mount (get-current-mount)))
+                                (release-now-playing-request request))
+                               (t
+                                (render-now-playing data)
+                                (release-now-playing-request request))))))
+                   (catch (lambda (error)
+                            (when (eq request *now-playing-request*)
+                              (ps:chain console (log "Could not fetch stream status:" error)))
+                            (fail-now-playing-request request)))))
+            (:catch (error)
+              (fail-now-playing-request request)))
+           (ps:@ request promise))))
 
      ;; Update favorite count display
      (defun update-favorite-information ()

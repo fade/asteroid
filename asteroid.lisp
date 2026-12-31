@@ -882,7 +882,7 @@
      :title "ASTEROID RADIO"
      :station-name "ASTEROID RADIO"
      :status-message "🟢 LIVE - Broadcasting asteroid music for hackers"
-     :listeners "0"
+     :stats now-playing-stats
      :connection-error (not now-playing-stats)
      :stream-quality "128kbps MP3"
      :stream-base-url *stream-base-url*
@@ -913,7 +913,7 @@
    :title "ASTEROID RADIO"
    :station-name "ASTEROID RADIO"
    :status-message "🟢 LIVE - Broadcasting asteroid music for hackers"
-   :listeners "0"
+   :stats (icecast-now-playing *stream-base-url*)
    :stream-quality "128kbps MP3"
    :stream-base-url *stream-base-url*
    :curated-channel-name (get-curated-channel-name)

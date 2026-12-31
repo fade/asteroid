@@ -180,23 +180,12 @@
       (log:warn "Scheduler DB load failed, using defaults: ~a" e))))
 
 (defun save-schedule-entry-to-db (hour playlist-name)
-  "Save or update a schedule entry in the database."
-  (handler-case
-      (with-db
-        (postmodern:query 
-         (:insert-into 'playlist_schedule
-          :set 'hour hour 'playlist playlist-name 'updated_at (:now))
-         :on-conflict-update 'hour
-         :update-set 'playlist playlist-name 'updated_at (:now)))
-    (error (e)
-      ;; Try simpler upsert approach
-      (handler-case
-          (with-db
-            (postmodern:query
-             "INSERT INTO playlist_schedule (hour, playlist, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (hour) DO UPDATE SET playlist = $2, updated_at = NOW()"
-             hour playlist-name))
-        (error (e2)
-          (log:warn "Scheduler could not save schedule entry: ~a" e2))))))
+  "Persist HOUR (0-23 UTC) and PLAYLIST-NAME. Propagate database failures."
+  (with-db
+    (postmodern:query
+     "INSERT INTO playlist_schedule (hour, playlist, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (hour) DO UPDATE SET playlist = EXCLUDED.playlist, updated_at = NOW()"
+     hour playlist-name))
+  t)
 
 (defun delete-schedule-entry-from-db (hour)
   "Delete a schedule entry from the database."

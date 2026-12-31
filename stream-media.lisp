@@ -22,7 +22,7 @@
     (append files-in-current-dir files-in-subdirs)))
 
 (defun extract-metadata-with-taglib (file-path)
-  "Extract metadata using taglib library"
+  "Read text tags and file metadata. Unavailable technical fields are zero."
   (handler-case
       (let* ((audio-file (audio-streams:open-audio-file (namestring file-path)))
              (file-info (sb-posix:stat file-path))
@@ -34,17 +34,11 @@
               :title (or (abstract-tag:title audio-file) (pathname-name file-path))
               :artist (or (abstract-tag:artist audio-file) "Unknown Artist")
               :album (or (abstract-tag:album audio-file) "Unknown Album")
-              :duration (or (and (slot-exists-p audio-file 'audio-streams::duration)
-                                 (slot-boundp audio-file 'audio-streams::duration)
-                                 (round (audio-streams::duration audio-file)))
-                            0)
-              :bitrate (or (and (slot-exists-p audio-file 'audio-streams::bit-rate)
-                                (slot-boundp audio-file 'audio-streams::bit-rate)
-                                (round (audio-streams::bit-rate audio-file)))
-                           0)))
+              ;; Taglib has no public duration or bitrate readers.
+              :duration 0
+              :bitrate 0))
     (error (e)
       (format t "Warning: Could not extract metadata from ~a: ~a~%" file-path e)
-      ;; Fallback to basic file metadata
       (extract-basic-metadata file-path))))
 
 (defun extract-basic-metadata (file-path)
