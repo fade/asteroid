@@ -5,6 +5,7 @@
 (in-package :asteroid)
 
 ;; Login page (GET)
+
 (define-page-with-limit login #@"/login" ()
   "User login page"
   (let ((username (radiance:post-var "username"))
@@ -15,7 +16,6 @@
           (if user
               (progn
                 ;; Login successful - store user ID in session
-                (format t "Login successful for user: ~a~%" (dm:field user "username"))
                 (handler-case
                     (progn
                       (let* ((user-id (dm:id user))
@@ -25,17 +25,13 @@
                                               ((string-equal user-role "admin") "/admin")
                                               ;; All other users go to their profile
                                               (t "/profile"))))
-                        (format t "User ID from DB: ~a~%" user-id)
-                        (format t "User role: ~a, redirecting to: ~a~%" user-role redirect-path)
                         (setf (session:field "user-id") user-id)
-                        (format t "User ID #~a persisted in session.~%" (session:field "user-id"))
                         (radiance:redirect redirect-path)))
-                  (error (e)
-                    (format t "Session error: ~a~%" e)
+                  (error ()
+                    (emit-operational-event :error :auth :auth.failure :reason :session)
                     "Login successful but session error occurred")))
               ;; Login failed - show form with error
               (progn
-                (format t "Login unsuccessful for user: ~a~%" username)
                 (clip:process-to-string
                  (load-template "login")
                  :title "Asteroid Radio - Login"
@@ -209,7 +205,6 @@
   (let ((status (account-post-error)))
     (when status
       (return-from asteroid/user/activate (account-request-error status :api t))))
-  (format t "Activation of user: #~a set to ~a~%" user-id active)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))
@@ -248,7 +243,6 @@
   (let ((status (account-post-error)))
     (when status
       (return-from asteroid/user/role (account-request-error status :api t))))
-  (format t "Role of user: #~a set to ~a~%" user-id role)
   (with-error-handling
     (let ((user (when user-id
                    (find-user-by-id user-id)))

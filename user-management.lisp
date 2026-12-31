@@ -63,65 +63,46 @@
           (dm:field user "last-login") nil)
     (handler-case
         (db:with-transaction ()
-          (format t "Inserting user data: ~a~%" user)
-          (let ((result (dm:insert user)))
-            (format t "Insert result: ~a~%" result)
-            (format t "User created: ~a (~a)~%" username role)
-            t))
-      (error (e)
-        (format t "Error creating user ~a: ~a~%" username e)
+          (dm:insert user)
+          t)
+      (error ()
+        (emit-operational-event :error :auth :auth.failure :reason :create)
         nil))))
 
 (defun find-user-by-username (username)
-  "Find a user by username"
-  (format t "Searching for user: ~a~%" username)
-  (let ((user (dm:get-one "USERS" (db:query (:= 'username username)))))
-    (when user
-      (format t "Found user '~a' with id #~a~%" username (dm:id user))
-      user)))
+  "Find a user by username."
+  (handler-case (dm:get-one "USERS" (db:query (:= 'username username)))
+    (error (condition)
+      (emit-operational-event :error :auth :auth.failure :reason :lookup)
+      (error condition))))
 
 (defun find-user-by-id (user-id)
-  "Find a user by ID"
-  (format t "Looking for user with ID: ~a (type: ~a)~%" user-id (type-of user-id))
-  (let* ((user-id (if (stringp user-id)
-                      (parse-integer user-id)
-                      user-id))
-         (user (dm:get-one "USERS" (db:query (:= '_id user-id)))))
-    (when user
-      (format t "Found user '~a' with id #~a~%"
-              (dm:field user "username")
-              (dm:id user))
-      user)))
-
+  "Find a user by ID."
+  (handler-case
+      (let ((id (if (stringp user-id) (parse-integer user-id) user-id)))
+        (dm:get-one "USERS" (db:query (:= '_id id))))
+    (error (condition)
+      (emit-operational-event :error :auth :auth.failure :reason :lookup)
+      (error condition))))
 
 (defun authenticate-user (username password)
-  "Authenticate a user with username and password"
-  (format t "Attempting to authenticate user: ~a~%" username)
+  "Authenticate an active account and update its last-login timestamp."
   (let ((user (find-user-by-username username)))
-    (format t "User found: ~a~%" (if user "YES" "NO"))
-    (when user
-      (let ((user-active (dm:field user "active"))
-            (user-password (dm:field user "password-hash")))
-        (handler-case
-            (progn
-              (format t "User active: ~a~%" user-active)
-              (format t "Password hash from DB: ~a~%" user-password)
-              (format t "Password verification: ~a~%"
-                      (verify-password password user-password)))
-          (error (e)
-            (format t "Error during user data access: ~a~%" e)))
-        (when (and (= 1 user-active)
-                   (verify-password password user-password))
-          ;; Update last login using data-model (database agnostic)
+    (if (and user (= 1 (dm:field user "active"))
+             (verify-password password (dm:field user "password-hash")))
+        (progn
           (handler-case
               (progn
-                (setf (dm:field user "last-login") 
+                (setf (dm:field user "last-login")
                       (format-timestamp-iso8601 (local-time:now)))
-                ;; Use data-model-save to normalize all timestamp fields before saving
                 (data-model-save user))
-            (error (e)
-              (format t "Warning: Could not update last-login: ~a~%" e)))
-          user)))))
+            (error ()
+              (emit-operational-event :warn :auth :auth.failure :reason :last-login)))
+          (emit-operational-event :debug :auth :auth.result :reason :accepted)
+          user)
+        (progn
+          (emit-operational-event :debug :auth :auth.result :reason :denied)
+          nil))))
 
 (defun hash-password (password)
   "Hash a password using ironclad"
@@ -130,55 +111,31 @@
     (ironclad:byte-array-to-hex-string (ironclad:produce-digest digest))))
 
 (defun verify-password (password hash)
-  "Verify a password against its hash"
-  (let ((computed-hash (hash-password password)))
-    (format t "Computed hash: ~a~%" computed-hash)
-    (format t "Stored hash:   ~a~%" hash)
-    (format t "Match: ~a~%" (string= computed-hash hash))
-    (string= computed-hash hash)))
+  "Verify a password against its hash without logging either value."
+  (string= (hash-password password) hash))
 
 (defun reset-user-password (username new-password)
-  "Reset a user's password"
+  "Reset the account password and verify the stored hash without logging it."
   (let ((user (find-user-by-username username)))
-    (if user
-        (handler-case
-            (let ((new-hash (hash-password new-password))
-                  (user-id (dm:id user)))
-              (format t "Resetting password for user: ~a (ID: ~a, type: ~a)~%" username user-id (type-of user-id))
-              (format t "Old hash: ~a~%" (dm:field user "password-hash"))
-              (format t "New hash: ~a~%" new-hash)
-              ;; Try direct update with uppercase field name to match stored case
-              (setf (dm:field user "password-hash") new-hash)
-              ;; (dm:save user)
-              (data-model-save user)
-              ;; Verify the update worked
-              (let ((updated-user (find-user-by-username username)))
-                (format t "Verification - fetching user again...~%")
-                (let ((updated-hash (dm:field updated-user "password-hash")))
-                  (format t "Updated password hash in DB: ~a~%" updated-hash)
-                  (format t "Expected hash: ~a~%" new-hash)
-                  (let ((match (string= updated-hash new-hash)))
-                    (format t "Password update match: ~a~%" match)
-                    (if match
-                        (progn
-                          (format t "Password reset successful for user: ~a~%" username)
-                          t)
-                        (progn
-                          (format t "Password reset FAILED - hash didn't update~%")
-                          nil))))))
-          (error (e)
-            (format t "Error resetting password for ~a: ~a~%" username e)
-            nil))
-        (progn
-          (format t "User not found: ~a~%" username)
-          nil))))
+    (when user
+      (handler-case
+          (let ((new-hash (hash-password new-password)))
+            (setf (dm:field user "password-hash") new-hash)
+            (data-model-save user)
+            (let* ((updated-user (find-user-by-username username))
+                   (match (string= (dm:field updated-user "password-hash") new-hash)))
+              (unless match
+                (emit-operational-event :warn :auth :auth.failure :reason :verification))
+              match))
+        (error ()
+          (emit-operational-event :error :auth :auth.failure :reason :reset)
+          nil)))))
 
 (defun user-has-role-p (user role)
   "Check if user has the specified role"
   (when user
     (let* ((role-value (dm:field user "role"))
            (user-role (intern (string-upcase role-value) :keyword)))
-      (format t "User role: ~a, checking against: ~a~%" user-role role)
       (or (eq user-role role)
           (and (eq role :listener) (member user-role '(:dj :admin)))
           (and (eq role :dj) (eq user-role :admin))))))
@@ -188,10 +145,12 @@
   (handler-case
       (let ((user-id (session:field "user-id")))
         (when user-id
-          (let ((user (find-user-by-id user-id)))
-            (when (and user (eql 1 (dm:field user "active")))
-              user))))
-    (error () nil)))
+          (let ((user (handler-case (find-user-by-id user-id)
+                        (error () nil))))
+            (when (and user (eql 1 (dm:field user "active"))) user))))
+    (error ()
+      (emit-operational-event :error :auth :auth.failure :reason :lookup)
+      nil)))
 
 (defun get-current-user-id ()
   "Return the active session account's ID, or NIL."
@@ -301,14 +260,8 @@ Recheck the actor, reject self-deactivation, and retain an active administrator.
   (change-user-access user-id :active 1))
 
 (defun get-all-users ()
-  "Get all users from database"
-  (format t "Getting all users from database...~%")
-  (let ((users (dm:get "USERS" (db:query :all))))
-    (format t "Total users in database: ~a~%" (length users))
-    (dolist (user users)
-      (format t "User: ~a~%" (dm:field user "username"))
-      (format t "User _id field: ~a (type: ~a)~%" (dm:id user) (type-of (dm:id user))))
-    users))
+  "Return all stored accounts without logging account data."
+  (dm:get "USERS" (db:query :all)))
 
 (defun get-user-stats ()
   "Get user statistics"
@@ -333,27 +286,19 @@ Recheck the actor, reject self-deactivation, and retain an active administrator.
                               (string= role "admin")))
                           (get-all-users))))
     (unless existing-admins
-      (format t "~%Creating default admin user...~%")
-      (format t "Username: admin~%")
-      (format t "Password: asteroid123~%")
-      (format t "Please change this password after first login!~%~%")
       (create-user "admin" "admin@asteroid.radio" "asteroid123" :role :admin :active t))))
 
 (defun initialize-user-system ()
   "Initialize the user management system"
-  (format t "Initializing user management system...~%")
+  nil
   ;; Skip database check at startup - database queries hang with current setup
-  (format t "Skipping admin creation check - database already initialized~%")
-  (format t "User management initialization complete.~%")
   ;; Try immediate initialization first
   #+nil
   (handler-case
       (progn
-        (format t "Setting up user management...~%")
         (create-default-admin)
-        (format t "User management initialization complete.~%"))
-    (error (e)
-      (format t "Database not ready, will retry in background: ~a~%" e)
+        nil)
+    (error ()
       ;; Fallback to delayed initialization
       (bt:make-thread 
        (lambda ()
@@ -362,12 +307,10 @@ Recheck the actor, reject self-deactivation, and retain an active administrator.
              (sleep 3)) ; Give database more time to initialize
            (handler-case
                (progn
-                 (format t "Retrying user management setup...~%")
                  (create-default-admin)
-                 (format t "User management initialization complete.~%")
                  (return))
-             (error (e)
-               (format t "Error initializing user system: ~a~%" e)))))
+             (error ()
+               nil))))
        :name "user-init"))))
 
 (defun dump-users (users)
@@ -391,27 +334,17 @@ Recheck the actor, reject self-deactivation, and retain an active administrator.
       csv-data)))
 
 (defun ensure-users (filename)
-  (let* ((users (get-users-from-csv filename)))
-    (princ users)
-    (loop 
-      for (_id username email password-hash role active created-date last-login) in users
-      do
-         (progn
-           (format t "~&_id: ~A, username: ~A, email: ~A password-hash: ~A role: ~A active: ~A created-date: ~A  last-login: ~A" _id username email password-hash role active created-date last-login)
-           (let ((user (dm:hull "USERS")))
-             (setf (dm:field user "username") username)
-             (setf (dm:field user "email") email)
-             (setf (dm:field user "password-hash") password-hash)
-             (setf (dm:field user "role") role)
-             (setf (dm:field user "active") active)
-             (setf (dm:field user "created-date") created-date)
-             (setf (dm:field user "last-login") nil)
-
+  (loop for (_id username email password-hash role active created-date last-login)
+          in (get-users-from-csv filename)
+        do (let ((user (dm:hull "USERS")))
+             (setf (dm:field user "username") username
+                   (dm:field user "email") email
+                   (dm:field user "password-hash") password-hash
+                   (dm:field user "role") role
+                   (dm:field user "active") active
+                   (dm:field user "created-date") created-date
+                   (dm:field user "last-login") nil)
              (handler-case
-                 (db:with-transaction ()
-                   (format t "Inserting user: ~A~%" user)
-                   (let ((result (dm:insert user)))
-                     (format t "Insert result: ~A~%" result)
-                     (format t "User created: ~A (~A)~%" username role)))
-               (error (e)
-                 (format t "Error creating user ~A: ~A~%" username e))))))))
+                 (db:with-transaction () (dm:insert user) nil)
+               (error ()
+                 (emit-operational-event :error :auth :auth.failure :reason :import))))))

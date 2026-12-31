@@ -8,7 +8,7 @@
                     <span class="star-icon">☆</span>
                 </button>
             </div>
-            <p>Listeners: <span id="current-listeners" lquery="(text listeners)">1</span></p>
+            <p>Listeners: <span id="current-listeners" lquery='(text (if (integerp listeners) listeners "Unavailable"))'>Unavailable</span></p>
             <input type="hidden" id="current-track-id" lquery="(val track-id)" value="">
             <input type="hidden" id="favorite-count-value" lquery="(val favorite-count)" value="0">
             <p class="favorite-count" id="favorite-count-display"></p>
@@ -23,6 +23,6 @@
             </c:then>
         </c:if>
         <p>Track: <span>NA</span></p>
-        <p>Listeners: <span>NA</span></p>
+        <p>Listeners: <span id="current-listeners">Unavailable</span></p>
     </c:else>
 </c:if>

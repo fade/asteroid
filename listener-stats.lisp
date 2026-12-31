@@ -16,14 +16,14 @@
 (defvar *stats-polling-active* nil
   "Flag to control polling loop")
 
-(defvar *icecast-stats-url* "http://localhost:8000/admin/stats"
-  "Icecast admin stats endpoint (XML)")
+(defvar *stats-polling-wakeup* (bt:make-condition-variable)
+  "Wake the poller when shutdown is requested.")
 
-(defvar *icecast-admin-user* "admin"
-  "Icecast admin username")
+(defvar *stats-polling-lock* (bt:make-lock "stats state")
+  "Protect the poller stop flag and interval wait.")
 
-(defvar *icecast-admin-pass* "asteroid_admin_2024"
-  "Icecast admin password")
+(defvar *stats-polling-lifecycle-lock* (bt:make-recursive-lock "stats lifecycle")
+  "Serialise poller start and stop operations.")
 
 (defvar *geoip-api-url* "http://ip-api.com/json/~a?fields=status,countryCode,city,regionName"
   "GeoIP lookup API (free tier: 45 req/min)")
@@ -171,20 +171,8 @@
     (nreverse sources)))
 
 (defun fetch-icecast-stats ()
-  "Fetch current statistics from Icecast admin XML endpoint"
-  (handler-case
-      (let ((response (drakma:http-request *icecast-stats-url* 
-                                           :want-stream nil
-                                           :connection-timeout 5
-                                           :basic-authorization (list *icecast-admin-user* 
-                                                                      *icecast-admin-pass*))))
-        ;; Response is XML, return as string for parsing
-        (if (stringp response)
-            response
-            (babel:octets-to-string response :encoding :utf-8)))
-    (error (e)
-      (log:warn "Failed to fetch Icecast stats: ~a" e)
-      nil)))
+  "Fetch current statistics through the shared administrative request policy."
+  (icecast-admin-request (icecast-admin-endpoint *stream-base-url* "stats.xml")))
 
 (defun parse-icecast-sources (xml-string)
   "Parse Icecast XML stats and extract source/mount information.
@@ -193,20 +181,10 @@
     (extract-xml-sources xml-string)))
 
 (defun fetch-icecast-listclients (mount)
-  "Fetch listener list for a specific mount from Icecast admin"
-  (handler-case
-      (let* ((url (format nil "http://localhost:8000/admin/listclients?mount=~a" mount))
-             (response (drakma:http-request url
-                                            :want-stream nil
-                                            :connection-timeout 5
-                                            :basic-authorization (list *icecast-admin-user* 
-                                                                       *icecast-admin-pass*))))
-        (if (stringp response)
-            response
-            (babel:octets-to-string response :encoding :utf-8)))
-    (error (e)
-      (log:debug "Failed to fetch listclients for ~a: ~a" mount e)
-      nil)))
+  "Fetch MOUNT's clients through the shared administrative request policy."
+  (icecast-admin-request
+   (icecast-admin-endpoint *stream-base-url* "listclients"
+                           (format nil "mount=~a" (drakma:url-encode mount :utf-8)))))
 
 (defun extract-listener-ips (xml-string)
   "Extract listener IPs from Icecast listclients XML"
@@ -514,32 +492,53 @@
   (collect-geo-stats-from-web-listeners))
 
 (defun stats-polling-loop ()
-  "Main polling loop - runs in background thread"
+  "Poll until stopped, with an interruptible interval wait."
   (log:info "Listener statistics polling started (interval: ~as)" *stats-polling-interval*)
-  (loop while *stats-polling-active*
+  (loop while (bt:with-lock-held (*stats-polling-lock*) *stats-polling-active*)
         do (handler-case
                (poll-and-store-stats)
              (error (e)
                (log:error "Polling error: ~a" e)))
-           (sleep *stats-polling-interval*))
+           (bt:with-lock-held (*stats-polling-lock*)
+             (when *stats-polling-active*
+               (bt:condition-wait *stats-polling-wakeup* *stats-polling-lock*
+                                  :timeout *stats-polling-interval*))))
   (log:info "Listener statistics polling stopped"))
 
 (defun start-stats-polling ()
-  "Start the background statistics polling thread"
-  (when *stats-polling-thread*
-    (stop-stats-polling))
-  (setf *stats-polling-active* t)
-  (setf *stats-polling-thread*
-        (bt:make-thread #'stats-polling-loop :name "stats-poller"))
-  (log:info "Stats polling thread started"))
+  "Start one poller. Signal an error if the previous poller is still stopping."
+  (bt:with-recursive-lock-held (*stats-polling-lifecycle-lock*)
+    (unless (stop-stats-polling)
+      (error "The previous statistics poller is still stopping"))
+    (bt:with-lock-held (*stats-polling-lock*)
+      (setf *stats-polling-active* t)
+      (setf *stats-polling-thread*
+            (bt:make-thread #'stats-polling-loop :name "stats-poller")))
+    (log:info "Stats polling thread started")
+    t))
 
 (defun stop-stats-polling ()
-  "Stop the background statistics polling thread"
-  (setf *stats-polling-active* nil)
-  (when (and *stats-polling-thread* (bt:thread-alive-p *stats-polling-thread*))
-    (bt:join-thread *stats-polling-thread* 5))
-  (setf *stats-polling-thread* nil)
-  (log:info "Stats polling thread stopped"))
+  "Request shutdown and wait at most five seconds. Return NIL if still running.
+Retain a live thread's handle so a restart cannot overlap it."
+  (bt:with-recursive-lock-held (*stats-polling-lifecycle-lock*)
+    (bt:with-lock-held (*stats-polling-lock*)
+      (setf *stats-polling-active* nil)
+      (bt:condition-notify *stats-polling-wakeup*))
+    (let ((thread *stats-polling-thread*)
+          (deadline (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
+      (when (and thread (not (eq thread (bt:current-thread))))
+        (loop while (and (bt:thread-alive-p thread)
+                         (< (get-internal-real-time) deadline))
+              do (sleep 0.01)))
+      (if (and thread (bt:thread-alive-p thread))
+          (progn
+            (log:warn "Stats polling thread is still stopping")
+            nil)
+          (progn
+            (when thread (bt:join-thread thread))
+            (setf *stats-polling-thread* nil)
+            (log:info "Stats polling thread stopped")
+            t)))))
 
 ;;; Initialization
 

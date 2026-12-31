@@ -1,0 +1,39 @@
+{
+  "recorded_utc": "2026-12-31T16:59:14.922562+00:00",
+  "icecast": "2.4.4 Debian 2.4.4-4+b2 amd64; cached package SHA-256 e0bba95ec159f0605417ab07de460f899ea6d5688cae9b6ee8329c589dc4eab4",
+  "recipe": "Loopback only, GET /admin/stats.xml; two ffmpeg anullsrc MP3 streams; two HTTP listeners on /asteroid.mp3, one on /asteroid-shuffle.mp3; invalid ephemeral password for HTTP 401. Response bodies unedited, generated audio not stored.",
+  "captures": {
+    "zero": {
+      "status": 200,
+      "content_type": "text/xml; charset=utf-8",
+      "sha256": "c91fb5c7420f33cb1650e97894ea1df9016e97572ba39712aec1d4649ae1c826",
+      "global": "0",
+      "mounts": {}
+    },
+    "mounted-zero": {
+      "status": 200,
+      "content_type": "text/xml; charset=utf-8",
+      "sha256": "dbcfb6668be87e36eadfb9b18c3acbc5e5879adad5ef1eaf82560949f873da38",
+      "global": "0",
+      "mounts": {
+        "/asteroid-shuffle.mp3": "0",
+        "/asteroid.mp3": "0"
+      }
+    },
+    "multi-mount": {
+      "status": 200,
+      "content_type": "text/xml; charset=utf-8",
+      "sha256": "f3b916335576811d54f8cc7436c41f1605e23770002bf6013c3369b5a1b95d28",
+      "global": "3",
+      "mounts": {
+        "/asteroid-shuffle.mp3": "1",
+        "/asteroid.mp3": "2"
+      }
+    },
+    "unavailable": {
+      "status": 401,
+      "content_type": "text/plain; charset=utf-8",
+      "sha256": "63f20f2e53ae40d2a6a1d3848cdba252063966b800ee198bc8b3a4d5e5ad8be3"
+    }
+  }
+}

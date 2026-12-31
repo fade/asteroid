@@ -2,7 +2,8 @@ FROM infiniteproject/icecast:latest
 
 # Copy entrypoint script
 COPY icecast-entrypoint.sh /usr/local/bin/icecast-entrypoint.sh
-RUN chmod +x /usr/local/bin/icecast-entrypoint.sh
+COPY configure-icecast.sh /usr/local/bin/configure-icecast
+RUN chmod +x /usr/local/bin/icecast-entrypoint.sh /usr/local/bin/configure-icecast
 
 # Copy base config and YP snippet
 COPY icecast-base.xml /etc/icecast-base.xml

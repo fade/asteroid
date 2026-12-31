@@ -114,7 +114,9 @@ redirect."
 
 (defun call-account-mutation (actor endpoint input &key (found t))
   "Return status, account lookups, and mutations for ACTOR's account request."
-  (let ((lookups ()) (mutations ()))
+  (let ((lookups ()) (mutations ())
+        (fields (alexandria:alist-hash-table '(("username" . "target-user"))
+                                           :test 'equal)))
     (values
      (call-with-account-actor
       actor (concatenate 'string "api/" endpoint)
@@ -122,10 +124,8 @@ redirect."
         (with-stubbed-functions
             ((asteroid::find-user-by-id
               (lambda (id) (push id lookups) (when found :target-user)))
-             (dm:field
-              (lambda (user field)
-                (declare (ignore user field))
-                "target-user"))
+             (dm:field-table
+              (lambda (user) (declare (ignore user)) fields))
              (asteroid::activate-user
               (lambda (id) (push (list :activate id) mutations) t))
              (asteroid::deactivate-user

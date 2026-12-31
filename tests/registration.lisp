@@ -8,7 +8,10 @@
   (make-string length :initial-element (code-char code)))
 
 (define-test existing-identities/login-does-not-apply-new-name-rules
-  (let ((name "legacy name") (lookups ()))
+  (let ((name "legacy name") (lookups ())
+        (fields (alexandria:alist-hash-table
+                 '(("active" . 1) ("password-hash" . "synthetic-test-hash"))
+                 :test 'equal)))
     (with-stubbed-functions
         ((asteroid::valid-new-username-p
           (lambda (&rest arguments)
@@ -16,13 +19,8 @@
             (error "New-name validation reached an existing identity.")))
          (asteroid::find-user-by-username
           (lambda (username) (push username lookups) :legacy-user))
-         (dm:field
-          (lambda (user field)
-            (declare (ignore user))
-            (cond ((string= field "active") 1)
-                  ((string= field "password-hash") "synthetic-test-hash"))))
-         ((setf dm:field)
-          (lambda (value user field) (declare (ignore user field)) value))
+         (dm:field-table
+          (lambda (user) (declare (ignore user)) fields))
          (asteroid::verify-password
           (lambda (password hash) (declare (ignore password hash)) t))
          (asteroid::format-timestamp-iso8601
